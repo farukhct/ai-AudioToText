@@ -17,6 +17,7 @@ import { HistoryView } from "./components/HistoryView";
 import { InstallGuideView } from "./components/InstallGuideView";
 import { PythonKitView } from "./components/PythonKitView";
 import { RadialGauge } from "./components/RadialGauge";
+import { TextToAudioView } from "./components/TextToAudioView";
 import { WaveformBar } from "./components/WaveformBar";
 import { buildDocxBlobClient } from "./lib/docxClient";
 import { isBinaryResponse, readJsonResponse } from "./lib/http";
@@ -557,6 +558,7 @@ export default function App() {
 
   const navItems: { id: TabId; label: string }[] = [
     { id: "command", label: "COMMAND CENTER" },
+    { id: "tts", label: "TEXT TO AUDIO" },
     { id: "python", label: "PYTHON KIT" },
     { id: "guide", label: "INSTALL GUIDE" },
     { id: "history", label: "HISTORY" },
@@ -1165,6 +1167,14 @@ export default function App() {
               </div>
             </aside>
           </div>
+        )}
+
+        {activeTab === "tts" && (
+          <TextToAudioView
+            key="tab-tts"
+            initialTranscript={transcript}
+            onNotify={showNotice}
+          />
         )}
 
         {activeTab === "python" && (

@@ -546,6 +546,88 @@ async function startServer() {
     }
   });
 
+  // Text-to-Audio synthesis using gemini-3.8-flash-lite-tts (unary returns complete WAV)
+  const ALLOWED_TTS_VOICES = new Set(["Kore", "Puck", "Charon", "Fenrir", "Zephyr"]);
+  const ALLOWED_TTS_LANGUAGES = new Set(["en-US", "bn-BD", "hi-IN"]);
+
+  app.post("/api/text-to-audio", async (req, res) => {
+    const rawText = String(req.body?.text || "").trim();
+    if (!rawText) {
+      res.status(400).json({ error: "Please enter text to convert to audio." });
+      return;
+    }
+    if (rawText.length > 5000) {
+      res.status(400).json({ error: "Text exceeds the 5,000-character limit per generation." });
+      return;
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: "GEMINI_API_KEY is not configured in Settings > Secrets.",
+      });
+      return;
+    }
+
+    const rawVoice = String(req.body?.voice || "Kore").trim();
+    const voice = ALLOWED_TTS_VOICES.has(rawVoice) ? rawVoice : "Kore";
+
+    const rawLang = String(req.body?.language || "en-US").trim();
+    const language = ALLOWED_TTS_LANGUAGES.has(rawLang) ? rawLang : "en-US";
+
+    const style = String(req.body?.style || "").trim().slice(0, 120);
+
+    try {
+      const inputBlock: {
+        type: "text";
+        text: string;
+        annotations?: Array<{ type: "speech_metadata"; style: string }>;
+      } = {
+        type: "text",
+        text: rawText,
+      };
+      if (style) {
+        inputBlock.annotations = [{ type: "speech_metadata", style }];
+      }
+
+      const interaction = await audioAi.interactions.create({
+        model: "gemini-3.8-flash-lite-tts",
+        input: [inputBlock],
+        response_format: { type: "audio" },
+        generation_config: {
+          speech_config: [
+            {
+              language,
+              voice,
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        res.status(502).json({ error: "No audio data was returned by the speech service." });
+        return;
+      }
+
+      const wavBuffer = Buffer.from(audio.data, "base64");
+      res.setHeader("Content-Type", "audio/wav");
+      res.setHeader("Content-Disposition", 'attachment; filename="audio_core_speech.wav"');
+      res.setHeader("Content-Length", String(wavBuffer.length));
+      res.send(wavBuffer);
+    } catch (error) {
+      const status =
+        typeof (error as { status?: number })?.status === "number"
+          ? (error as { status: number }).status
+          : 500;
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Text-to-audio generation failed due to an upstream service error.";
+      res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+    }
+  });
+
   // Ensure unmatched /api/* routes always return JSON instead of SPA index.html
   app.use("/api", (req, res) => {
     res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
