@@ -69,6 +69,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>("command");
   const [clock, setClock] = useState(() => new Date());
   const [health, setHealth] = useState<ServerHealth | null>(null);
+  const [apiMode, setApiMode] = useState<"checking" | "live" | "static">("checking");
 
   // Audio state
   const [audioFile, setAudioFile] = useState<File | null>(null);
@@ -135,16 +136,24 @@ export default function App() {
 
   // Check server health on mount
   useEffect(() => {
-    fetch("/api/health")
+    fetch("/api/health", { cache: "no-store" })
       .then(async (r) => {
         const data = await readJsonResponse<ServerHealth>(r, "Health check failed.");
         if (!r.ok) return null;
         return data;
       })
       .then((data) => {
-        if (data) setHealth(data);
+        if (data) {
+          setHealth(data);
+          setApiMode("live");
+        } else {
+          setApiMode("static");
+        }
       })
-      .catch(() => setHealth(null));
+      .catch(() => {
+        setHealth(null);
+        setApiMode("static");
+      });
   }, []);
 
   // Clean up object URL on change/unmount
@@ -315,6 +324,7 @@ export default function App() {
     try {
       const res = await fetch("/api/transcribe", {
         method: "POST",
+        cache: "no-store",
         body: formData,
         signal: controller.signal,
       });
@@ -677,8 +687,22 @@ export default function App() {
                   <div className="space-y-2 flex-1 min-w-0 font-hud-mono text-[11.5px]">
                     <div className="flex justify-between gap-2">
                       <span className="text-[#7ab6cc]">Preview</span>
-                      <span className="text-white truncate">
-                        {health?.hasApiKey ? "Active" : "Checking"}
+                      <span
+                        className={`truncate ${
+                          apiMode === "live" && health?.hasApiKey
+                            ? "text-emerald-300"
+                            : apiMode === "static"
+                            ? "text-amber-300"
+                            : "text-white"
+                        }`}
+                      >
+                        {apiMode === "checking"
+                          ? "Checking"
+                          : apiMode === "live"
+                          ? health?.hasApiKey
+                            ? "Active"
+                            : "No Key"
+                          : "No Backend"}
                       </span>
                     </div>
                     <div className="flex justify-between gap-2">

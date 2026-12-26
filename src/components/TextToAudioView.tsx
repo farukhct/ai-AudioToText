@@ -84,6 +84,7 @@ export function TextToAudioView({ initialTranscript = "", onNotify }: TextToAudi
       const res = await fetch("/api/text-to-audio", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        cache: "no-store",
         body: JSON.stringify({ text: cleanText, voice, language, style }),
       });
 

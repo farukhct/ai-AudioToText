@@ -16,10 +16,24 @@ export async function readJsonResponse<T = Record<string, unknown>>(
 
   if (looksLikeHtml) {
     const statusLabel = res.status ? ` (HTTP ${res.status})` : "";
+    let endpointLabel = "The API endpoint";
+    if (res.url) {
+      try {
+        endpointLabel = new URL(res.url).pathname;
+      } catch {
+        endpointLabel = res.url;
+      }
+    }
+    const isAppShell = /AUDIO\s*\/\/\s*CORE/i.test(rawText);
+    if (isAppShell && res.status === 200) {
+      throw new Error(
+        `${endpointLabel} returned the app HTML page instead of JSON${statusLabel}. ` +
+          `This URL is serving a static build without the backend API. Open the live Development App preview, or use GET PYTHON .ZIP to run the offline Whisper app locally.`
+      );
+    }
     throw new Error(
-      `The server returned an HTML page instead of JSON${statusLabel}. ` +
-        `Make sure the full-stack server is running (npm run dev / node server.ts), ` +
-        `or try a smaller audio file.`
+      `${endpointLabel} returned an HTML page instead of JSON${statusLabel}. ` +
+        `Please refresh the page to reconnect the server and try again.`
     );
   }
 

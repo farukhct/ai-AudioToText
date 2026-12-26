@@ -110,6 +110,12 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "4mb" }));
 
+  // Prevent proxies/CDNs/browsers from caching API responses or stale HTML fallbacks
+  app.use("/api", (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+  });
+
   // Health endpoint for the HUD
   app.get("/api/health", (_req, res) => {
     res.json({
