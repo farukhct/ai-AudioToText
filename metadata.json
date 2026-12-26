@@ -1,0 +1,6 @@
+{
+  "name": "AUDIO // CORE — Whisper Transcription Studio",
+  "description": "Local Python Flask + OpenAI Whisper audio-to-text converter with a J.A.R.V.I.S. Command Center HUD, live browser transcription preview, formatted .docx export, and downloadable offline Python kit.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
