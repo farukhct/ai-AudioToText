@@ -568,7 +568,6 @@ export default function App() {
 
   const navItems: { id: TabId; label: string }[] = [
     { id: "command", label: "COMMAND CENTER" },
-    { id: "tts", label: "TEXT TO AUDIO" },
     { id: "python", label: "PYTHON KIT" },
     { id: "guide", label: "INSTALL GUIDE" },
     { id: "history", label: "HISTORY" },
@@ -670,7 +669,8 @@ export default function App() {
       {/* MAIN CONTENT VIEW */}
       <main className="flex-1 flex flex-col gap-3">
         {activeTab === "command" && (
-          <div key="tab-command" className="grid grid-cols-1 lg:grid-cols-[270px_minmax(0,1fr)_260px] gap-3 items-stretch">
+          <div key="tab-command" className="flex flex-col gap-3">
+            <div className="grid grid-cols-1 lg:grid-cols-[270px_minmax(0,1fr)_260px] gap-3 items-stretch">
             {/* LEFT COLUMN: Overview & Audio Telemetry */}
             <aside className="flex flex-col gap-3">
               <div className="hud-panel hud-panel-chamfer p-4">
@@ -1190,15 +1190,15 @@ export default function App() {
                 </button>
               </div>
             </aside>
-          </div>
-        )}
+            </div>
 
-        {activeTab === "tts" && (
-          <TextToAudioView
-            key="tab-tts"
-            initialTranscript={transcript}
-            onNotify={showNotice}
-          />
+            {/* Text To Audio Section inside Command Center */}
+            <TextToAudioView
+              key="command-tts"
+              initialTranscript={transcript}
+              onNotify={showNotice}
+            />
+          </div>
         )}
 
         {activeTab === "python" && (

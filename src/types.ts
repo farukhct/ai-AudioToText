@@ -1,4 +1,4 @@
-export type TabId = "command" | "tts" | "python" | "guide" | "history";
+export type TabId = "command" | "python" | "guide" | "history";
 
 export type HudStatus = "ready" | "recording" | "transcribing" | "complete" | "error";
 
