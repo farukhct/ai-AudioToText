@@ -6,7 +6,9 @@ A lightweight, stateless Python tool built with **Flask**, **OpenAI Whisper** (C
 
 ```text
 audio-core/
+├── .gitignore
 ├── app.py
+├── setup.py
 ├── requirements.txt
 ├── templates/
 │   └── index.html
@@ -36,7 +38,7 @@ Verify it works:
 ffmpeg -version
 ```
 
-### 2. Install Python Dependencies (Python 3.10+)
+### 2. Run One-Time Setup (Python 3.10+)
 Inside the project folder (a virtual environment is recommended):
 
 ```bash
@@ -46,8 +48,10 @@ python -m venv .venv
 # macOS / Linux:
 source .venv/bin/activate
 
-pip install -r requirements.txt
+python setup.py
 ```
+
+`setup.py` validates your Python version, installs `requirements.txt`, checks bundle files, and verifies FFmpeg is available on `PATH`.
 
 ### 3. Launch the App
 ```bash
@@ -61,3 +65,4 @@ Open your browser to: **http://127.0.0.1:5000**
 - **GPU Acceleration:** If PyTorch detects an NVIDIA CUDA GPU, Whisper automatically switches from CPU to CUDA for faster transcription.
 - **Privacy:** All audio processing happens locally on your machine. Temporary uploads and `.docx` files are deleted automatically from `temp/`.
 - **Supported Languages:** Auto-Detect, English, Bengali, and Hindi (Whisper handles many more languages automatically when set to `Auto-Detect`).
+

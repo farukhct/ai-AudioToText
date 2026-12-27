@@ -1,36 +1,79 @@
-import { type ChangeEvent, type DragEvent, useEffect, useRef, useState } from "react";
 import {
-  Check,
-  Copy,
+  type ChangeEvent,
+  type DragEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  AlertTriangle,
+  Bell,
+  Calendar,
+  ChevronRight,
   Download,
-  FileAudio,
-  FileCode2,
-  FileText,
+  Maximize2,
   Mic,
-  RotateCcw,
+  Pause,
+  Play,
+  Plus,
+  Power,
+  Radar,
+  Shield,
   Square,
+  Undo2,
   Upload,
+  Volume2,
   X,
 } from "lucide-react";
 import { ArcReactorCore } from "./components/ArcReactorCore";
+import { type ActiveModalId, CommandModals } from "./components/CommandModals";
 import { HistoryView } from "./components/HistoryView";
 import { InstallGuideView } from "./components/InstallGuideView";
+import { HudModule, MarkDock, SystemsRingGrid } from "./components/MarkDock";
 import { PythonKitView } from "./components/PythonKitView";
-import { RadialGauge } from "./components/RadialGauge";
-import { TextToAudioView } from "./components/TextToAudioView";
 import { WaveformBar } from "./components/WaveformBar";
+import {
+  DEFAULT_LOOK,
+  loadCommandState,
+  mapWmoCodeToLabel,
+  saveCommandState,
+} from "./lib/commandData";
 import { buildDocxBlobClient } from "./lib/docxClient";
-import { isBinaryResponse, readJsonResponse } from "./lib/http";
+import {
+  apiFetch,
+  isBinaryResponse,
+  isCookieCheckUrl,
+  readJsonResponse,
+  SessionAuthError,
+} from "./lib/http";
 import { buildPythonKitZipBlob } from "./lib/pythonKitBundle";
 import type {
+  AlertItem,
+  ApprovalItem,
+  CommandSettings,
+  ConfirmRequest,
+  CoreStage,
+  DeviceItem,
   HudStatus,
   LanguageCode,
+  LookSettings,
+  MemoryCategory,
+  MemoryEntry,
+  MemoryProfile,
   ModelSize,
+  OperationItem,
+  ScheduleEvent,
   ServerHealth,
   TabId,
+  TaskItem,
   TranscriptRecord,
+  UndoEntry,
+  WeatherState,
 } from "./types";
 
+const APP_VERSION = "v1.0.68";
 const HISTORY_STORAGE_KEY = "audio_core_transcript_history_v1";
 const ALLOWED_EXTS = ["mp3", "wav", "m4a", "ogg", "flac", "mp4", "webm"];
 
@@ -40,6 +83,38 @@ const LANGUAGE_LABELS: Record<LanguageCode, string> = {
   bn: "Bengali",
   hi: "Hindi",
 };
+
+interface BrowserSpeechRecognitionEvent {
+  results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }>;
+}
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+interface NavigatorWithExtras extends Navigator {
+  connection?: {
+    downlink?: number;
+    effectiveType?: string;
+    addEventListener?: (name: string, cb: () => void) => void;
+    removeEventListener?: (name: string, cb: () => void) => void;
+  };
+  getBattery?: () => Promise<{ level: number; charging: boolean }>;
+}
+
+interface PerformanceWithMemory extends Performance {
+  memory?: {
+    usedJSHeapSize: number;
+    jsHeapSizeLimit: number;
+  };
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -54,6 +129,16 @@ function formatDuration(seconds: number | null): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function formatUptime(totalSeconds: number): string {
+  const days = Math.floor(totalSeconds / 86400);
+  const hrs = Math.floor((totalSeconds % 86400) / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  if (days > 0) return `${days}d ${hrs}h`;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
 function loadHistory(): TranscriptRecord[] {
   try {
     const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
@@ -66,24 +151,67 @@ function loadHistory(): TranscriptRecord[] {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>("command");
-  const [clock, setClock] = useState(() => new Date());
-  const [health, setHealth] = useState<ServerHealth | null>(null);
-  const [apiMode, setApiMode] = useState<"checking" | "live" | "static">("checking");
+  const initialCmd = useMemo(() => loadCommandState(), []);
 
-  // Audio state
+  const [activeTab, setActiveTab] = useState<TabId>("command");
+  const [activeModal, setActiveModal] = useState<ActiveModalId>(null);
+  const [clock, setClock] = useState(() => new Date());
+  const [uptimeSeconds, setUptimeSeconds] = useState(0);
+  const [health, setHealth] = useState<ServerHealth | null>(null);
+  const [apiMode, setApiMode] = useState<"checking" | "live" | "static" | "auth">("checking");
+
+  // Command Center persisted workspace state
+  const [devices, setDevices] = useState<DeviceItem[]>(initialCmd.devices);
+  const [schedule, setSchedule] = useState<ScheduleEvent[]>(initialCmd.schedule);
+  const [alerts, setAlerts] = useState<AlertItem[]>(initialCmd.alerts);
+  const [tasks, setTasks] = useState<TaskItem[]>(initialCmd.tasks);
+  const [approvals, setApprovals] = useState<ApprovalItem[]>(initialCmd.approvals);
+  const [operations, setOperations] = useState<OperationItem[]>(initialCmd.operations);
+  const [settings, setSettings] = useState<CommandSettings>(initialCmd.settings);
+  const [look, setLook] = useState<LookSettings>(initialCmd.look);
+  const [profile, setProfile] = useState<MemoryProfile>(initialCmd.profile);
+  const [memories, setMemories] = useState<MemoryEntry[]>(initialCmd.memories);
+
+  // Mark LVIII safety & recovery layers: Undo Stack + Confirmation Gate
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
+
+  // Quick-add inline task input
+  const [addingTask, setAddingTask] = useState(false);
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+
+  // System Scan state
+  const [scanning, setScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState(0);
+
+  // Live Browser Telemetry (real APIs where supported)
+  const [storagePct, setStoragePct] = useState<number | null>(null);
+  const [memoryPct, setMemoryPct] = useState<number | null>(null);
+  const [batteryPct, setBatteryPct] = useState<number | null>(null);
+  const [online, setOnline] = useState<boolean>(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
+  const [downlinkMbps, setDownlinkMbps] = useState<number | null>(null);
+
+  // Weather (live Open-Meteo, no API key needed)
+  const [weather, setWeather] = useState<WeatherState>({
+    city: initialCmd.settings.weatherCity,
+    tempC: null,
+    condition: "Loading",
+    loading: false,
+    error: null,
+  });
+
+  // Audio-to-Text state
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioDuration, setAudioDuration] = useState<number | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
-
-  // Options matching the Python spec
   const [modelSize, setModelSize] = useState<ModelSize>("base");
   const [language, setLanguage] = useState<LanguageCode>("auto");
   const [includeTimestamps, setIncludeTimestamps] = useState(false);
-
-  // Transcription & export state
   const [status, setStatus] = useState<HudStatus>("ready");
+  const [decodeProgress, setDecodeProgress] = useState(0);
   const [transcript, setTranscript] = useState("");
   const [detectedLanguage, setDetectedLanguage] = useState("Auto-Detect");
   const [activeSourceName, setActiveSourceName] = useState<string>("");
@@ -94,31 +222,147 @@ export default function App() {
   const [exportingDocx, setExportingDocx] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
 
-  // Microphone recording state
+  // Text-to-Audio state (shared between compact card & full studio modal)
+  const [ttsText, setTtsText] = useState("");
+  const [ttsVoice, setTtsVoice] = useState("Kore");
+  const [ttsLanguage, setTtsLanguage] = useState("en-US");
+  const [ttsStyle, setTtsStyle] = useState("");
+  const [ttsGenerating, setTtsGenerating] = useState(false);
+  const [ttsAudioUrl, setTtsAudioUrl] = useState<string | null>(null);
+  const [ttsError, setTtsError] = useState<string | null>(null);
+
+  // Voice & Mic recording
   const [recording, setRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [micStream, setMicStream] = useState<MediaStream | null>(null);
+  const [voiceActive, setVoiceActive] = useState(false);
 
-  // Local history
+  // History
   const [history, setHistory] = useState<TranscriptRecord[]>(() => loadHistory());
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
-  const abortRef = useRef<AbortController | null>(null);
+  const abortRef = useRef<(() => void) | null>(null);
+  const progressTimerRef = useRef<number | null>(null);
+  const scanTimerRef = useRef<number | null>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const mountedAtRef = useRef(Date.now());
 
-  // Persist history
+  const speakIfEnabled = useCallback(
+    (message: string) => {
+      if (!settings.speakResponses || typeof window === "undefined" || !("speechSynthesis" in window)) {
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(message);
+        utter.rate = 1.02;
+        window.speechSynthesis.speak(utter);
+      } catch {
+        // Ignore blocked speech synthesis
+      }
+    },
+    [settings.speakResponses]
+  );
+
+  const showNotice = useCallback(
+    (msg: string, speak = false) => {
+      setNoticeMsg(msg);
+      if (speak) speakIfEnabled(msg);
+      window.setTimeout(() => {
+        setNoticeMsg((cur) => (cur === msg ? null : cur));
+      }, 3200);
+    },
+    [speakIfEnabled]
+  );
+
+  const clearProgressTimer = useCallback(() => {
+    if (progressTimerRef.current !== null) {
+      window.clearInterval(progressTimerRef.current);
+      progressTimerRef.current = null;
+    }
+  }, []);
+
+  // Undo stack helper (keeps last 20 reversible actions)
+  const pushUndo = useCallback((label: string, restore: () => void) => {
+    const entry: UndoEntry = {
+      id: `undo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      restore,
+    };
+    setUndoStack((prev) => [entry, ...prev].slice(0, 20));
+  }, []);
+
+  const handleUndoLast = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const [latest, ...rest] = prev;
+      try {
+        latest.restore();
+        showNotice(`Undid: ${latest.label}`);
+      } catch {
+        showNotice("Could not undo last action.");
+      }
+      return rest;
+    });
+  }, [showNotice]);
+
+  // Ctrl+Z / Cmd+Z shortcut when not typing inside a form control
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) {
+        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+        if (tag === "input" || tag === "textarea" || tag === "select") return;
+        if (undoStack.length > 0) {
+          e.preventDefault();
+          handleUndoLast();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [undoStack.length, handleUndoLast]);
+
+  // Apply live Look theme & background pattern to <html> so fixed modals keep true positions
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute("data-hud-theme", look.theme);
+    root.classList.remove("hud-bg-grid", "hud-bg-hex", "hud-bg-stars", "hud-bg-plain");
+    root.classList.add(`hud-bg-${look.bgPattern}`);
+  }, [look.theme, look.bgPattern]);
+
+  // Persist Command Center state
+  useEffect(() => {
+    saveCommandState({
+      devices,
+      schedule,
+      alerts,
+      tasks,
+      approvals,
+      operations,
+      settings,
+      look,
+      profile,
+      memories,
+    });
+  }, [devices, schedule, alerts, tasks, approvals, operations, settings, look, profile, memories]);
+
+  // Persist transcript history
   useEffect(() => {
     try {
       window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history.slice(0, 30)));
     } catch {
-      // Ignore storage quota errors
+      // Ignore quota errors
     }
   }, [history]);
 
-  // Clock ticker
+  // Clock & Uptime ticker
   useEffect(() => {
-    const timer = window.setInterval(() => setClock(new Date()), 1000);
+    const timer = window.setInterval(() => {
+      setClock(new Date());
+      setUptimeSeconds(Math.floor((Date.now() - mountedAtRef.current) / 1000));
+    }, 1000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -128,15 +372,84 @@ export default function App() {
       setRecordingSeconds(0);
       return;
     }
-    const timer = window.setInterval(() => {
-      setRecordingSeconds((prev) => prev + 1);
-    }, 1000);
+    const timer = window.setInterval(() => setRecordingSeconds((p) => p + 1), 1000);
     return () => window.clearInterval(timer);
   }, [recording]);
 
-  // Check server health on mount
+  // Cleanup timers / object URLs / streams
   useEffect(() => {
-    fetch("/api/health", { cache: "no-store" })
+    return () => {
+      clearProgressTimer();
+      if (scanTimerRef.current !== null) window.clearInterval(scanTimerRef.current);
+      recognitionRef.current?.stop();
+    };
+  }, [clearProgressTimer]);
+
+  useEffect(() => {
+    return () => {
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+    };
+  }, [audioUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
+    };
+  }, [ttsAudioUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (micStream) micStream.getTracks().forEach((t) => t.stop());
+    };
+  }, [micStream]);
+
+  // Real browser telemetry (storage quota, heap memory, battery, network)
+  const sampleBrowserTelemetry = useCallback(() => {
+    const nav = navigator as NavigatorWithExtras;
+    setOnline(navigator.onLine);
+    if (typeof nav.connection?.downlink === "number") {
+      setDownlinkMbps(nav.connection.downlink);
+    }
+    const perf = performance as PerformanceWithMemory;
+    if (perf.memory && perf.memory.jsHeapSizeLimit > 0) {
+      setMemoryPct(
+        Math.min(100, Math.round((perf.memory.usedJSHeapSize / perf.memory.jsHeapSizeLimit) * 100))
+      );
+    }
+    if (navigator.storage?.estimate) {
+      navigator.storage
+        .estimate()
+        .then((est) => {
+          if (est.quota && est.quota > 0) {
+            setStoragePct(Math.max(1, Math.min(100, Math.round(((est.usage || 0) / est.quota) * 100))));
+          }
+        })
+        .catch(() => {});
+    }
+    if (nav.getBattery) {
+      nav
+        .getBattery()
+        .then((bat) => setBatteryPct(Math.round(bat.level * 100)))
+        .catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    sampleBrowserTelemetry();
+    const onNetChange = () => sampleBrowserTelemetry();
+    window.addEventListener("online", onNetChange);
+    window.addEventListener("offline", onNetChange);
+    const id = window.setInterval(sampleBrowserTelemetry, 15000);
+    return () => {
+      window.removeEventListener("online", onNetChange);
+      window.removeEventListener("offline", onNetChange);
+      window.clearInterval(id);
+    };
+  }, [sampleBrowserTelemetry]);
+
+  // Fetch server health on mount
+  const fetchHealth = useCallback(() => {
+    apiFetch("/api/health")
       .then(async (r) => {
         const data = await readJsonResponse<ServerHealth>(r, "Health check failed.");
         if (!r.ok) return null;
@@ -150,35 +463,88 @@ export default function App() {
           setApiMode("static");
         }
       })
-      .catch(() => {
+      .catch((err) => {
         setHealth(null);
-        setApiMode("static");
+        setApiMode(err instanceof SessionAuthError ? "auth" : "static");
       });
   }, []);
 
-  // Clean up object URL on change/unmount
   useEffect(() => {
-    return () => {
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
-    };
-  }, [audioUrl]);
+    fetchHealth();
+  }, [fetchHealth]);
 
-  // Clean up mic stream on unmount
-  useEffect(() => {
-    return () => {
-      if (micStream) {
-        micStream.getTracks().forEach((t) => t.stop());
+  // Fetch real live weather from Open-Meteo (no API key needed)
+  const fetchWeatherForCity = useCallback(async (cityName: string) => {
+    const cleanCity = cityName.trim();
+    if (!cleanCity) return;
+    setWeather((prev) => ({ ...prev, city: cleanCity, loading: true, error: null }));
+    try {
+      const geoRes = await fetch(
+        `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cleanCity)}&count=1&format=json`
+      );
+      if (!geoRes.ok) throw new Error("Weather lookup unavailable.");
+      const geoData = (await geoRes.json()) as {
+        results?: Array<{ name: string; latitude: number; longitude: number }>;
+      };
+      const match = geoData.results?.[0];
+      if (!match) {
+        setWeather({
+          city: cleanCity,
+          tempC: null,
+          condition: "City not found",
+          loading: false,
+          error: `Could not locate "${cleanCity}".`,
+        });
+        return;
       }
-    };
-  }, [micStream]);
+      const wRes = await fetch(
+        `https://api.open-meteo.com/v1/forecast?latitude=${match.latitude}&longitude=${match.longitude}&current=temperature_2m,weather_code`
+      );
+      if (!wRes.ok) throw new Error("Forecast unavailable.");
+      const wData = (await wRes.json()) as {
+        current?: { temperature_2m?: number; weather_code?: number };
+      };
+      const temp =
+        typeof wData.current?.temperature_2m === "number"
+          ? Math.round(wData.current.temperature_2m)
+          : null;
+      const cond =
+        typeof wData.current?.weather_code === "number"
+          ? mapWmoCodeToLabel(wData.current.weather_code)
+          : "Clear";
+      setWeather({
+        city: match.name,
+        tempC: temp,
+        condition: cond,
+        loading: false,
+        error: null,
+      });
+    } catch {
+      setWeather((prev) => ({
+        ...prev,
+        loading: false,
+        condition: "Offline",
+        error: "Could not reach weather service.",
+      }));
+    }
+  }, []);
 
-  const showNotice = (msg: string) => {
-    setNoticeMsg(msg);
-    window.setTimeout(() => {
-      setNoticeMsg((cur) => (cur === msg ? null : cur));
-    }, 2800);
-  };
+  useEffect(() => {
+    fetchWeatherForCity(settings.weatherCity);
+  }, [settings.weatherCity, fetchWeatherForCity]);
 
+  // Auto-approve pending items when Auto-approve toggle is enabled
+  useEffect(() => {
+    if (!settings.autoApprove) return;
+    const pending = approvals.filter((a) => a.status === "pending");
+    if (pending.length === 0) return;
+    setApprovals((prev) =>
+      prev.map((a) => (a.status === "pending" ? { ...a, status: "approved" } : a))
+    );
+    showNotice(`Auto-approved ${pending.length} pending request(s).`, true);
+  }, [settings.autoApprove, approvals, showNotice]);
+
+  // Audio file loader
   const applyAudioFile = (file: File | null) => {
     setErrorMsg(null);
     if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -188,7 +554,10 @@ export default function App() {
       setAudioUrl(null);
       setAudioDuration(null);
       setActiveSourceName("");
-      if (status !== "transcribing") setStatus("ready");
+      if (status !== "transcribing" && status !== "stopped") {
+        setStatus("ready");
+        setDecodeProgress(0);
+      }
       return;
     }
 
@@ -202,7 +571,7 @@ export default function App() {
 
     if (file.size > 25 * 1024 * 1024) {
       setErrorMsg(
-        "This file is over 25 MB for the browser preview. Download the local Python kit to process files up to 100 MB offline."
+        "File exceeds 25 MB browser preview limit. Download PYTHON .ZIP for files up to 100 MB offline."
       );
       return;
     }
@@ -213,20 +582,17 @@ export default function App() {
     setAudioDuration(null);
     setActiveSourceName(file.name);
     setProcessingSeconds(null);
+    setDecodeProgress(0);
     setStatus("ready");
 
-    // Read duration quietly via Audio element
     const probe = new Audio(nextUrl);
     probe.addEventListener("loadedmetadata", () => {
-      if (Number.isFinite(probe.duration)) {
-        setAudioDuration(probe.duration);
-      }
+      if (Number.isFinite(probe.duration)) setAudioDuration(probe.duration);
     });
   };
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0] || null;
-    applyAudioFile(file);
+    applyAudioFile(e.target.files?.[0] || null);
   };
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
@@ -234,9 +600,7 @@ export default function App() {
     setIsDragOver(true);
   };
 
-  const handleDragLeave = () => {
-    setIsDragOver(false);
-  };
+  const handleDragLeave = () => setIsDragOver(false);
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -245,7 +609,12 @@ export default function App() {
     if (file) applyAudioFile(file);
   };
 
+  // Live microphone recording
   const startRecording = async () => {
+    if (status === "stopped") {
+      showNotice("System halted. Press Take Control to resume.");
+      return;
+    }
     setErrorMsg(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setErrorMsg("Microphone recording is not supported in this browser.");
@@ -278,7 +647,7 @@ export default function App() {
         stream.getTracks().forEach((t) => t.stop());
         setMicStream(null);
         setRecording(false);
-        showNotice("Recording captured. Ready to transcribe.");
+        showNotice("Recording captured. Click Transcribe to decode.", true);
       };
 
       mediaRecorderRef.current = recorder;
@@ -294,26 +663,50 @@ export default function App() {
 
   const stopRecording = () => {
     const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== "inactive") {
-      recorder.stop();
-    }
+    if (recorder && recorder.state !== "inactive") recorder.stop();
   };
 
   const toggleRecording = () => {
-    if (recording) {
-      stopRecording();
-    } else {
-      startRecording();
-    }
+    if (recording) stopRecording();
+    else startRecording();
   };
 
-  const handleTranscribe = async () => {
-    if (!audioFile || status === "transcribing") return;
-    setErrorMsg(null);
-    setStatus("transcribing");
+  // System Scan (real diagnostic check)
+  const handleSystemScan = useCallback(() => {
+    if (scanning) return;
+    if (status === "stopped") {
+      showNotice("Press Take Control before running a system scan.");
+      return;
+    }
+    setScanning(true);
+    setScanProgress(10);
+    sampleBrowserTelemetry();
+    fetchHealth();
+    showNotice("Running system diagnostic scan...", true);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
+    if (scanTimerRef.current !== null) window.clearInterval(scanTimerRef.current);
+    let pct = 10;
+    scanTimerRef.current = window.setInterval(() => {
+      pct = Math.min(100, pct + 18);
+      setScanProgress(pct);
+      if (pct >= 100) {
+        if (scanTimerRef.current !== null) {
+          window.clearInterval(scanTimerRef.current);
+          scanTimerRef.current = null;
+        }
+        setScanning(false);
+        showNotice("System scan complete. All diagnostics refreshed.", true);
+      }
+    }, 280);
+  }, [scanning, status, sampleBrowserTelemetry, fetchHealth, showNotice]);
+
+  // Transcription with real XHR upload progress + live decoding %
+  const handleTranscribe = async () => {
+    if (!audioFile || status === "transcribing" || status === "stopped") return;
+    setErrorMsg(null);
+    clearProgressTimer();
+    setDecodeProgress(0);
+    setStatus("transcribing");
 
     const formData = new FormData();
     formData.append("audio", audioFile);
@@ -321,22 +714,143 @@ export default function App() {
     formData.append("language", language);
     formData.append("include_timestamps", includeTimestamps ? "true" : "false");
 
+    const expectedDecodeMs = Math.max(
+      4000,
+      Math.min(45000, audioDuration ? audioDuration * 320 : audioFile.size / 140)
+    );
+    let decodePhaseStartedAt: number | null = null;
+
+    const startDecodeTimer = (basePercent: number) => {
+      if (progressTimerRef.current !== null) return;
+      decodePhaseStartedAt = Date.now();
+      setDecodeProgress((prev) => Math.max(prev, Math.round(basePercent)));
+      progressTimerRef.current = window.setInterval(() => {
+        if (decodePhaseStartedAt === null) return;
+        const elapsedMs = Date.now() - decodePhaseStartedAt;
+        const eased = 1 - Math.exp((-elapsedMs / expectedDecodeMs) * 2.2);
+        const next = Math.min(96, Math.round(basePercent + (96 - basePercent) * eased));
+        setDecodeProgress((prev) => Math.max(prev, next));
+      }, 150);
+    };
+
     try {
-      const res = await fetch("/api/transcribe", {
-        method: "POST",
-        cache: "no-store",
-        body: formData,
-        signal: controller.signal,
-      });
-      const data = await readJsonResponse<{
+      const data = await new Promise<{
         transcript?: string;
         detected_language?: string;
         processing_seconds?: number;
         error?: string;
-      }>(res, "Transcription failed.");
-      if (!res.ok) {
-        throw new Error(data.error || "Transcription failed.");
-      }
+      }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        abortRef.current = () => xhr.abort();
+
+        xhr.open("POST", "/api/transcribe", true);
+        xhr.withCredentials = true;
+
+        let fallbackTimer: number | null = window.setTimeout(() => {
+          fallbackTimer = null;
+          if (xhr.readyState > 0 && xhr.readyState < 4) startDecodeTimer(25);
+        }, 450);
+
+        const clearFallbackTimer = () => {
+          if (fallbackTimer !== null) {
+            window.clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+        };
+
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && event.total > 0) {
+            const uploadPct = Math.round((event.loaded / event.total) * 35);
+            setDecodeProgress((prev) => Math.max(prev, Math.min(35, uploadPct)));
+          }
+        };
+
+        xhr.upload.onload = () => {
+          clearFallbackTimer();
+          startDecodeTimer(35);
+        };
+
+        xhr.onload = () => {
+          clearFallbackTimer();
+          const responseUrl = xhr.responseURL || "";
+          const contentType = (xhr.getResponseHeader("content-type") || "").toLowerCase();
+          const rawText = xhr.responseText || "";
+
+          if (isCookieCheckUrl(responseUrl) || /cookie[_\s-]?check/i.test(rawText)) {
+            reject(new SessionAuthError());
+            return;
+          }
+
+          const looksLikeHtml =
+            contentType.includes("text/html") ||
+            /^\s*<!doctype/i.test(rawText) ||
+            /^\s*<html/i.test(rawText);
+
+          if (looksLikeHtml) {
+            const statusLabel = xhr.status ? ` (HTTP ${xhr.status})` : "";
+            let endpointLabel = "/api/transcribe";
+            if (responseUrl) {
+              try {
+                endpointLabel = new URL(responseUrl).pathname;
+              } catch {
+                endpointLabel = responseUrl;
+              }
+            }
+            reject(
+              new Error(
+                `${endpointLabel} returned an HTML page instead of JSON${statusLabel}. ` +
+                  `Please refresh the page to reconnect the server and try again.`
+              )
+            );
+            return;
+          }
+
+          let parsed: {
+            transcript?: string;
+            detected_language?: string;
+            processing_seconds?: number;
+            error?: string;
+          } = {};
+          if (rawText.trim()) {
+            try {
+              parsed = JSON.parse(rawText);
+            } catch {
+              reject(
+                new Error(
+                  xhr.status >= 200 && xhr.status < 300
+                    ? "Server returned invalid JSON data."
+                    : `Transcription failed. (HTTP ${xhr.status})`
+                )
+              );
+              return;
+            }
+          }
+
+          if (xhr.status < 200 || xhr.status >= 300) {
+            reject(new Error(parsed.error || `Transcription failed. (HTTP ${xhr.status})`));
+            return;
+          }
+
+          resolve(parsed);
+        };
+
+        xhr.onerror = () => {
+          clearFallbackTimer();
+          reject(new Error("Network error while uploading audio for transcription."));
+        };
+
+        xhr.onabort = () => {
+          clearFallbackTimer();
+          const abortErr = new Error("Transcription aborted.");
+          abortErr.name = "AbortError";
+          reject(abortErr);
+        };
+
+        xhr.send(formData);
+      });
+
+      clearProgressTimer();
+      setDecodeProgress(100);
 
       const resultText = String(data.transcript || "");
       const langLabel = String(data.detected_language || LANGUAGE_LABELS[language]);
@@ -348,7 +862,7 @@ export default function App() {
       setActiveSourceName(audioFile.name);
       setProcessingSeconds(elapsed);
       setStatus("complete");
-      showNotice("Transcription complete. Edit freely or download .docx.");
+      showNotice("Transcription complete. Open studio to edit or download .docx.", true);
 
       if (resultText.trim()) {
         const entry: TranscriptRecord = {
@@ -365,27 +879,231 @@ export default function App() {
         setHistory((prev) => [entry, ...prev].slice(0, 30));
       }
     } catch (err) {
+      clearProgressTimer();
+      setDecodeProgress(0);
       if ((err as Error).name === "AbortError") {
         setStatus("ready");
         showNotice("Transcription aborted.");
       } else {
+        if (err instanceof SessionAuthError) setApiMode("auth");
         setStatus("error");
         setErrorMsg(err instanceof Error ? err.message : "Unexpected transcription error.");
       }
     } finally {
+      clearProgressTimer();
       abortRef.current = null;
     }
   };
 
+  // Text-to-Audio synthesis
+  const handleGenerateTts = async () => {
+    const cleanText = ttsText.trim();
+    if (!cleanText || ttsGenerating || status === "stopped") return;
+    setTtsError(null);
+    setTtsGenerating(true);
+
+    try {
+      const res = await apiFetch("/api/text-to-audio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: cleanText,
+          voice: ttsVoice,
+          language: ttsLanguage,
+          style: ttsStyle,
+        }),
+      });
+
+      if (!res.ok || !isBinaryResponse(res, "audio")) {
+        const data = await readJsonResponse<{ error?: string }>(
+          res,
+          "Could not generate audio."
+        );
+        throw new Error(data.error || "Could not generate audio.");
+      }
+
+      const blob = await res.blob();
+      const nextUrl = URL.createObjectURL(blob);
+      if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
+      setTtsAudioUrl(nextUrl);
+      showNotice("Speech WAV generated.", true);
+    } catch (err) {
+      if (err instanceof SessionAuthError) setApiMode("auth");
+      setTtsError(err instanceof Error ? err.message : "Text-to-audio failed.");
+    } finally {
+      setTtsGenerating(false);
+    }
+  };
+
+  const handleDownloadTtsWav = () => {
+    if (!ttsAudioUrl) return;
+    const a = document.createElement("a");
+    a.href = ttsAudioUrl;
+    a.download = `audio_core_${ttsVoice.toLowerCase()}_${ttsLanguage}.wav`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showNotice("WAV audio downloaded.");
+  };
+
+  const handleClearTts = () => {
+    if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
+    setTtsAudioUrl(null);
+    setTtsText("");
+    setTtsError(null);
+    showNotice("Text-to-Audio cleared.");
+  };
+
+  // Voice Command handler (SpeechRecognition when available, falls back to mic recorder)
+  const handleVoiceCommandText = useCallback(
+    (rawSpoken: string) => {
+      const cmd = rawSpoken.toLowerCase().trim();
+      if (!cmd) return;
+      if (cmd.includes("calendar") || cmd.includes("schedule")) {
+        setActiveModal("calendar");
+        showNotice(`Voice command: "${rawSpoken}" — Opening calendar.`, true);
+      } else if (cmd.includes("scan")) {
+        handleSystemScan();
+      } else if (cmd.includes("alert")) {
+        setActiveModal("alerts");
+        showNotice("Opening alerts.", true);
+      } else if (cmd.includes("connect") || cmd.includes("device") || cmd.includes("app")) {
+        setActiveModal("devices");
+        showNotice("Opening connected apps.", true);
+      } else if (cmd.includes("task")) {
+        setActiveModal("tasks");
+        showNotice("Opening active tasks.", true);
+      } else if (cmd.includes("text to audio") || cmd.includes("voice studio")) {
+        setActiveModal("tts");
+        showNotice("Opening Text-to-Audio studio.", true);
+      } else if (cmd.includes("transcript") || cmd.includes("audio to text")) {
+        setActiveModal("stt");
+        showNotice("Opening Audio-to-Text studio.", true);
+      } else if (cmd.includes("python")) {
+        setActiveTab("python");
+        showNotice("Opening Python Kit.", true);
+      } else if (cmd.includes("theme") || cmd.includes("look") || cmd.includes("color")) {
+        setActiveModal("look");
+        showNotice("Opening appearance settings.", true);
+      } else if (cmd.includes("memory") || cmd.includes("remember")) {
+        setActiveModal("memory");
+        showNotice("Opening memory manager.", true);
+      } else if (cmd.includes("undo")) {
+        handleUndoLast();
+      } else if (cmd.includes("stop") || cmd.includes("halt")) {
+        setStatus("stopped");
+        showNotice("Emergency stop activated.", true);
+      } else {
+        setTtsText(rawSpoken);
+        showNotice(`Heard: "${rawSpoken}" (sent to Text-to-Audio).`, true);
+      }
+    },
+    [handleSystemScan, handleUndoLast, showNotice]
+  );
+
+  const toggleVoiceCommand = useCallback(() => {
+    if (status === "stopped") {
+      showNotice("System halted. Press Take Control to resume.");
+      return;
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => BrowserSpeechRecognition;
+      webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+
+    if (!SpeechRec) {
+      toggleRecording();
+      return;
+    }
+
+    if (voiceActive && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setVoiceActive(false);
+      return;
+    }
+
+    try {
+      const rec = new SpeechRec();
+      rec.continuous = settings.freeHand;
+      rec.interimResults = false;
+      rec.lang = "en-US";
+      rec.onresult = (event) => {
+        const last = event.results[event.results.length - 1];
+        if (last?.isFinal && last[0]?.transcript) {
+          handleVoiceCommandText(last[0].transcript);
+        }
+      };
+      rec.onerror = () => {
+        setVoiceActive(false);
+        showNotice("Voice recognition unavailable in this browser; switched to mic recorder.");
+      };
+      rec.onend = () => {
+        setVoiceActive(false);
+      };
+      recognitionRef.current = rec;
+      setVoiceActive(true);
+      rec.start();
+      showNotice("Listening for voice command...");
+    } catch {
+      setVoiceActive(false);
+      toggleRecording();
+    }
+  }, [status, settings.freeHand, voiceActive, handleVoiceCommandText, showNotice, toggleRecording]);
+
+  // Free Hand mode sync
+  useEffect(() => {
+    if (!settings.freeHand && voiceActive && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setVoiceActive(false);
+    }
+  }, [settings.freeHand, voiceActive]);
+
+  // Emergency Stop & Take Control
+  const handleEmergencyStop = () => {
+    clearProgressTimer();
+    if (scanTimerRef.current !== null) {
+      window.clearInterval(scanTimerRef.current);
+      scanTimerRef.current = null;
+    }
+    if (abortRef.current) {
+      abortRef.current();
+      abortRef.current = null;
+    }
+    if (recording) stopRecording();
+    if (voiceActive && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setVoiceActive(false);
+    }
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setScanning(false);
+    setScanProgress(0);
+    setDecodeProgress(0);
+    setOperations((prev) => prev.map((op) => ({ ...op, paused: true })));
+    setStatus("stopped");
+    showNotice("EMERGENCY STOP engaged. Active tasks & mic halted.");
+  };
+
+  const handleTakeControl = () => {
+    setSettings((prev) => ({ ...prev, manualOverride: !prev.manualOverride || status === "stopped" }));
+    setOperations((prev) => prev.map((op) => ({ ...op, paused: false })));
+    setStatus("ready");
+    setErrorMsg(null);
+    showNotice("Manual control active. All modules online.", true);
+  };
+
+  // Copy / TXT / DOCX / ZIP exports
   const handleCopyText = async (textToCopy = transcript) => {
     if (!textToCopy.trim()) return;
     try {
       await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
-      showNotice("Transcript copied to clipboard.");
+      showNotice("Transcript copied.");
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      showNotice("Clipboard access blocked by browser.");
+      showNotice("Clipboard access blocked.");
     }
   };
 
@@ -401,7 +1119,7 @@ export default function App() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    showNotice("Plain text file downloaded.");
+    showNotice("Plain text downloaded.");
   };
 
   const handleExportDocx = async (override?: {
@@ -422,11 +1140,10 @@ export default function App() {
 
     setErrorMsg(null);
     setExportingDocx(true);
-
     try {
       let blob: Blob | null = null;
       try {
-        const res = await fetch("/api/export-docx", {
+        const res = await apiFetch("/api/export-docx", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -437,24 +1154,11 @@ export default function App() {
             include_timestamps: payload.includeTimestamps,
           }),
         });
-        if (isBinaryResponse(res, "wordprocessingml")) {
-          blob = await res.blob();
-        } else if (!res.ok) {
-          const err = await readJsonResponse<{ error?: string }>(
-            res,
-            "Could not generate Word document."
-          ).catch(() => null);
-          if (err?.error) throw new Error(err.error);
-        }
-      } catch (serverErr) {
-        if (serverErr instanceof Error && serverErr.message.includes("empty")) {
-          throw serverErr;
-        }
+        if (isBinaryResponse(res, "wordprocessingml")) blob = await res.blob();
+      } catch {
+        // Fallback client-side builder below
       }
-
-      if (!blob) {
-        blob = await buildDocxBlobClient(payload);
-      }
+      if (!blob) blob = await buildDocxBlobClient(payload);
 
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -465,7 +1169,7 @@ export default function App() {
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      showNotice("Formatted Word (.docx) report downloaded.");
+      showNotice("Word (.docx) report downloaded.");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Word export failed.");
     } finally {
@@ -479,17 +1183,12 @@ export default function App() {
     try {
       let blob: Blob | null = null;
       try {
-        const res = await fetch("/api/download-python-kit");
-        if (isBinaryResponse(res, "zip")) {
-          blob = await res.blob();
-        }
+        const res = await apiFetch("/api/download-python-kit");
+        if (isBinaryResponse(res, "zip")) blob = await res.blob();
       } catch {
-        // Fall back to client-side packaging of the real python_bundle files
+        // Fall back to client-side bundle
       }
-
-      if (!blob) {
-        blob = await buildPythonKitZipBlob();
-      }
+      if (!blob) blob = await buildPythonKitZipBlob();
 
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -507,64 +1206,122 @@ export default function App() {
     }
   };
 
-  const handleReset = () => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
+  // Derived metrics
+  const onlineDevicesCount = devices.filter((d) => d.online).length;
+  const unresolvedAlerts = alerts.filter((a) => !a.resolved);
+  const pendingApprovals = approvals.filter((a) => a.status === "pending");
+  const cpuCores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
+
+  const systemHealthScore = useMemo(() => {
+    if (status === "stopped") return 0;
+    let score = 60;
+    if (online) score += 15;
+    if (apiMode === "live" && health?.hasApiKey) score += 15;
+    else if (apiMode === "checking") score += 8;
+    if (onlineDevicesCount > 0) {
+      score += Math.round((onlineDevicesCount / Math.max(1, devices.length)) * 10);
     }
-    if (recording) stopRecording();
-    if (fileInputRef.current) fileInputRef.current.value = "";
-    applyAudioFile(null);
-    setTranscript("");
-    setDetectedLanguage(LANGUAGE_LABELS[language]);
-    setProcessingSeconds(null);
-    setErrorMsg(null);
-    setStatus("ready");
-    showNotice("Workspace cleared.");
-  };
+    return Math.min(100, score);
+  }, [status, online, apiMode, health, onlineDevicesCount, devices.length]);
 
-  const wordCount = transcript.trim() ? transcript.trim().split(/\s+/).length : 0;
-  const charCount = transcript.length;
+  const activeStage: CoreStage =
+    recording || voiceActive
+      ? "listening"
+      : status === "transcribing" || ttsGenerating
+      ? "executing"
+      : scanning
+      ? "thinking"
+      : activeModal === "calendar" || activeModal === "tasks"
+      ? "planning"
+      : "listening";
 
-  // Real progress percentage driven by actual workflow state
-  const pipelinePercent =
-    status === "transcribing"
-      ? 68
-      : transcript.trim().length > 0 || status === "complete"
-      ? 100
-      : audioFile
-      ? 35
-      : recording
-      ? 20
-      : 0;
+  const liveOperations: OperationItem[] = useMemo(() => {
+    const dynamic: OperationItem[] = [];
+    if (status === "transcribing") {
+      dynamic.push({
+        id: "live-stt",
+        title: `Decoding ${audioFile?.name || "audio"}...`,
+        detail: `${modelSize.toUpperCase()} profile · ${LANGUAGE_LABELS[language]}`,
+        progress: decodeProgress,
+      });
+    }
+    if (ttsGenerating) {
+      dynamic.push({
+        id: "live-tts",
+        title: "Synthesizing speech WAV...",
+        detail: `Voice: ${ttsVoice} (${ttsLanguage})`,
+        progress: 65,
+      });
+    }
+    if (scanning) {
+      dynamic.push({
+        id: "live-scan",
+        title: "Running system scan...",
+        detail: "Checking storage, memory & API health",
+        progress: scanProgress,
+      });
+    }
+    const merged = [...dynamic, ...operations];
+    return merged.slice(0, 3);
+  }, [
+    status,
+    audioFile,
+    modelSize,
+    language,
+    decodeProgress,
+    ttsGenerating,
+    ttsVoice,
+    ttsLanguage,
+    scanning,
+    scanProgress,
+    operations,
+  ]);
 
-  const gaugeLabel =
-    status === "transcribing"
-      ? "ACTIVE"
-      : status === "complete"
-      ? "COMPLETE"
-      : recording
-      ? "REC LIVE"
-      : audioFile
-      ? "LOADED"
-      : "STANDBY";
+  const runningOpsCount = liveOperations.filter((op) => !op.paused && op.progress < 100).length ||
+    operations.filter((op) => !op.paused).length;
 
-  const statusBadgeText: Record<HudStatus, string> = {
-    ready: "READY",
-    recording: `RECORDING ${formatDuration(recordingSeconds)}`,
-    transcribing: "TRANSCRIBING",
-    complete: "COMPLETE",
-    error: "ERROR",
-  };
+  const networkLabel = !online
+    ? "Offline"
+    : downlinkMbps !== null
+    ? downlinkMbps >= 5
+      ? "Excellent"
+      : downlinkMbps >= 1.5
+      ? "Good"
+      : "Slow"
+    : "Online";
 
-  const statusBadgeClass: Record<HudStatus, string> = {
-    ready: "border-emerald-400/70 bg-emerald-500/12 text-emerald-200",
-    recording: "border-red-400/80 bg-red-500/18 text-red-200 shadow-[0_0_16px_rgba(239,68,68,0.35)]",
-    transcribing:
-      "border-[#00f0ff] bg-[#00f0ff]/16 text-[#8ef7ff] shadow-[0_0_18px_rgba(0,240,255,0.4)]",
-    complete: "border-emerald-400 bg-emerald-500/18 text-emerald-100",
-    error: "border-red-400 bg-red-500/16 text-red-200",
-  };
+  const topStatusLabel =
+    status === "stopped"
+      ? "EMERGENCY STOPPED"
+      : status === "transcribing"
+      ? `DECODING ${decodeProgress}%`
+      : status === "recording"
+      ? `REC ${formatDuration(recordingSeconds)}`
+      : ttsGenerating
+      ? "SYNTHESIZING"
+      : apiMode === "auth"
+      ? "AUTH REQUIRED"
+      : online
+      ? "ALL SYSTEMS OPERATIONAL"
+      : "OFFLINE MODE";
+
+  const topStatusClass =
+    status === "stopped" || status === "recording" || status === "error"
+      ? "border-red-400/75 bg-red-950/45 text-red-200"
+      : apiMode === "auth"
+      ? "border-amber-400/70 bg-amber-950/45 text-amber-200"
+      : "border-emerald-400/70 bg-emerald-500/12 text-emerald-200";
+
+  const previewStatusText =
+    apiMode === "checking"
+      ? "Checking"
+      : apiMode === "auth"
+      ? "Auth Needed"
+      : apiMode === "live"
+      ? health?.hasApiKey
+        ? "Active"
+        : "No Key"
+      : "No Backend";
 
   const navItems: { id: TabId; label: string }[] = [
     { id: "command", label: "COMMAND CENTER" },
@@ -573,9 +1330,108 @@ export default function App() {
     { id: "history", label: "HISTORY" },
   ];
 
+  const topTask = tasks[0];
+  const nextEvent = schedule.find((ev) => !ev.done) || schedule[0];
+
+  const acousticHeadline =
+    status === "stopped"
+      ? "HALTED"
+      : status === "transcribing"
+      ? `DECODING ${decodeProgress}%`
+      : voiceActive || recording
+      ? "LISTENING"
+      : ttsGenerating
+      ? "SYNTHESIZING"
+      : scanning
+      ? `SCANNING ${scanProgress}%`
+      : "STANDBY";
+
+  const motionClass =
+    look.motion === "still"
+      ? "hud-motion-still"
+      : look.motion === "calm"
+      ? "hud-motion-calm"
+      : "";
+
   return (
-    <div className="min-h-screen flex flex-col max-w-[1440px] mx-auto px-3 sm:px-4 py-3 gap-3">
-      {/* Hidden global file input */}
+    <div
+      className={`relative min-h-screen [@media(min-width:1280px)_and_(min-height:690px)]:h-screen [@media(min-width:1280px)_and_(min-height:690px)]:overflow-hidden flex flex-col max-w-[1720px] mx-auto px-2 sm:px-2.5 py-1.5 gap-1.5 ${motionClass}`}
+    >
+      {look.scanlines && <div aria-hidden="true" className="hud-scanlines-overlay" />}
+
+      {/* Mark LVIII Living HUD Guide Rings & Signal Connector Lines */}
+      {look.guideLines && activeTab === "command" && (
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 1600 900"
+          preserveAspectRatio="xMidYMid slice"
+          className="pointer-events-none fixed inset-0 w-full h-full z-0 opacity-45 hidden xl:block"
+        >
+          <circle
+            cx="640"
+            cy="410"
+            r="270"
+            fill="none"
+            stroke="var(--hud-cyan)"
+            strokeOpacity="0.12"
+            strokeWidth="1"
+            strokeDasharray="4 10"
+          />
+          <circle
+            cx="640"
+            cy="410"
+            r="390"
+            fill="none"
+            stroke="var(--hud-cyan)"
+            strokeOpacity="0.08"
+            strokeWidth="1"
+          />
+          {/* Left panels → Core */}
+          <path
+            d="M 245 190 L 385 190 L 460 280"
+            fill="none"
+            stroke="var(--hud-cyan)"
+            strokeOpacity="0.32"
+            strokeWidth="1.2"
+            className="animate-hud-connector"
+          />
+          <path
+            d="M 245 450 L 380 450 L 440 420"
+            fill="none"
+            stroke="var(--hud-cyan)"
+            strokeOpacity="0.28"
+            strokeWidth="1.2"
+            className="animate-hud-connector"
+          />
+          <path
+            d="M 245 690 L 395 690 L 485 570"
+            fill="none"
+            stroke="var(--hud-cyan)"
+            strokeOpacity="0.25"
+            strokeWidth="1.1"
+            className="animate-hud-connector"
+          />
+          {/* Right panels → Core */}
+          <path
+            d="M 1030 220 L 900 220 L 820 300"
+            fill="none"
+            stroke="var(--hud-cyan)"
+            strokeOpacity="0.32"
+            strokeWidth="1.2"
+            className="animate-hud-connector"
+          />
+          <path
+            d="M 1030 510 L 880 510 L 810 455"
+            fill="none"
+            stroke="var(--hud-cyan)"
+            strokeOpacity="0.26"
+            strokeWidth="1.1"
+            className="animate-hud-connector"
+          />
+        </svg>
+      )}
+
+      {/* Hidden global audio file input */}
       <input
         ref={fileInputRef}
         type="file"
@@ -584,28 +1440,43 @@ export default function App() {
         className="hidden"
       />
 
-      {/* TOP COMMAND BAR (mirrors reference image) */}
-      <header className="hud-panel hud-panel-chamfer px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-4">
-        {/* Left Brand Zone */}
-        <div className="flex items-center gap-3.5 shrink-0">
-          <div className="w-10 h-10 rounded-full border-2 border-[#00f0ff] bg-[radial-gradient(circle,rgba(0,240,255,0.32),rgba(2,12,28,0.95))] flex items-center justify-center shadow-[0_0_16px_rgba(0,240,255,0.45)] shrink-0">
-            <Mic className="w-5 h-5 text-[#00f0ff]" />
+      {/* TOP COMMAND BAR (Mark LVIII crisp header) */}
+      <header className="relative z-10 hud-panel hud-panel-chamfer-sm px-3 py-1.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+        {/* Left Brand & Clock */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div className="w-8 h-8 rounded-full border-2 border-[var(--hud-cyan)] bg-[radial-gradient(circle,color-mix(in_srgb,var(--hud-cyan)_34%,transparent),rgba(0,7,13,0.96))] flex items-center justify-center shadow-[0_0_14px_color-mix(in_srgb,var(--hud-cyan)_40%,transparent)] shrink-0">
+            <Mic className="w-4 h-4 text-[var(--hud-cyan)]" />
           </div>
-          <div className="leading-tight">
-            <h1 className="font-display text-base sm:text-lg font-extrabold tracking-[0.14em] text-white hud-text-glow whitespace-nowrap">
-              AUDIO // CORE
-            </h1>
-            <div className="font-hud-mono text-[11px] tracking-[0.12em] text-[#7bc3d8] whitespace-nowrap">
-              <span>{clock.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>
-              <span>{" · "}</span>
-              <span>{clock.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" })}</span>
+          <div className="leading-none">
+            <div className="font-display text-sm font-extrabold tracking-[0.16em] text-white hud-text-glow whitespace-nowrap">
+              {profile.assistantName || "AUDIO // CORE"}
+            </div>
+            <div className="mt-0.5 font-hud-mono text-[9px] tracking-[0.16em] text-[#7bc3d8] whitespace-nowrap uppercase">
+              {`${profile.userName || "Operator"} · MARK LVIII HUD`}
+            </div>
+          </div>
+          <div className="hidden sm:block pl-3 ml-1 border-l border-[var(--hud-cyan)]/25 leading-tight">
+            <div className="font-hud-mono text-[9px] tracking-[0.12em] text-[#7bc3d8] uppercase whitespace-nowrap">
+              {clock.toLocaleDateString([], {
+                weekday: "short",
+                month: "short",
+                day: "numeric",
+                year: "numeric",
+              })}
+            </div>
+            <div className="font-display text-sm font-bold tracking-[0.08em] text-white tabular-nums whitespace-nowrap">
+              {clock.toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+              })}
             </div>
           </div>
         </div>
 
         {/* Center Angled Navigation Tabs */}
         <nav
-          className="flex items-center gap-1.5 overflow-x-auto max-w-full"
+          className="flex items-center gap-1 overflow-x-auto max-w-full"
           aria-label="Workspace sections"
         >
           {navItems.map((item) => {
@@ -615,10 +1486,10 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`hud-tab px-4 py-2 font-display text-[11px] font-bold tracking-[0.13em] uppercase transition-all whitespace-nowrap shrink-0 border-b-2 ${
+                className={`hud-tab px-3.5 py-1.5 font-display text-[10px] font-bold tracking-[0.13em] uppercase transition-all whitespace-nowrap shrink-0 border-b-2 ${
                   active
-                    ? "bg-gradient-to-t from-[#00b8d9]/45 to-[#00f0ff]/18 text-white border-[#00f0ff] shadow-[0_0_18px_rgba(0,240,255,0.35)]"
-                    : "bg-[#04142b]/75 text-[#8ac8dc] border-[#00f0ff]/25 hover:text-white hover:bg-[#082247]/80"
+                    ? "bg-gradient-to-t from-[var(--hud-cyan-mid)]/45 to-[var(--hud-cyan)]/18 text-white border-[var(--hud-cyan)] shadow-[0_0_16px_color-mix(in_srgb,var(--hud-cyan)_34%,transparent)]"
+                    : "bg-[#010d14]/85 text-[#8ac8dc] border-[var(--hud-cyan)]/22 hover:text-white hover:bg-[#052030]/80"
                 }`}
               >
                 {item.label}
@@ -627,38 +1498,132 @@ export default function App() {
           })}
         </nav>
 
-        {/* Right Status & Primary ZIP Download */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Right Status + Undo + Alerts Bell + Download ZIP */}
+        <div className="flex items-center gap-2 shrink-0">
           <div
-            className={`hud-btn-cut px-3.5 py-1.5 border font-display text-[10.5px] font-bold tracking-[0.14em] uppercase whitespace-nowrap ${statusBadgeClass[status]}`}
+            className={`hud-btn-cut px-3 py-1 border font-display text-[9.5px] font-bold tracking-[0.12em] uppercase whitespace-nowrap ${topStatusClass}`}
             role="status"
             aria-live="polite"
           >
-            {statusBadgeText[status]}
+            {topStatusLabel}
           </div>
+
+          {undoStack.length > 0 && (
+            <button
+              type="button"
+              onClick={handleUndoLast}
+              className="h-8 px-2 border border-[var(--hud-cyan)]/40 bg-[#00070d]/85 text-[#8ef7ff] hover:text-white hover:border-[var(--hud-cyan)] flex items-center gap-1 font-hud-mono text-[10px] shrink-0 whitespace-nowrap"
+              title={`Undo: ${undoStack[0].label} (Ctrl+Z)`}
+              aria-label={`Undo ${undoStack[0].label}`}
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">UNDO</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveModal("alerts")}
+            className="relative w-8 h-8 border border-[var(--hud-cyan)]/35 bg-[#00070d]/85 text-[#8ef7ff] hover:text-white hover:border-[var(--hud-cyan)] flex items-center justify-center shrink-0"
+            aria-label="Open alerts"
+            title="Important Alerts"
+          >
+            <Bell className="w-3.5 h-3.5" />
+            {unresolvedAlerts.length > 0 && (
+              <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#ff3355] text-white font-hud-mono text-[9px] font-bold flex items-center justify-center">
+                {unresolvedAlerts.length}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
             onClick={handleDownloadPythonZip}
             disabled={downloadingZip}
-            className="hud-btn-cut px-4 py-2 bg-gradient-to-r from-[#008fa8] via-[#00e8ff] to-[#008fa8] text-[#031224] font-display text-[11px] font-bold tracking-[0.13em] uppercase flex items-center gap-1.5 shadow-[0_0_18px_rgba(0,240,255,0.38)] hover:brightness-110 transition-all disabled:opacity-60 whitespace-nowrap"
+            className="hud-btn-cut px-3 py-1.5 bg-[var(--hud-cyan)] text-[#000a12] font-display text-[10px] font-extrabold tracking-[0.11em] uppercase flex items-center gap-1 shadow-[0_0_14px_color-mix(in_srgb,var(--hud-cyan)_35%,transparent)] hover:brightness-110 transition-all disabled:opacity-60 whitespace-nowrap"
           >
             <span className="inline-flex items-center shrink-0">
-              <Download className="w-3.5 h-3.5 shrink-0" />
+              <Download className="w-3 h-3" />
             </span>
-            <span>{downloadingZip ? "PACKING..." : "GET PYTHON .ZIP"}</span>
+            <span>{downloadingZip ? "PACK..." : "PYTHON .ZIP"}</span>
           </button>
         </div>
       </header>
 
-      {/* Transient Feedback Banner */}
+      {/* Preview Session Auth Recovery Banner */}
+      {apiMode === "auth" && (
+        <div
+          role="alert"
+          className="border border-amber-400/60 bg-amber-950/65 px-3 py-1 font-hud-mono text-[11px] text-amber-100 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <span className="min-w-0">
+            Preview session cookie expired or is blocked. Refresh to reconnect, or allow cookies for this preview.
+          </span>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="hud-btn-cut px-3 py-0.5 bg-amber-400 text-[#040914] font-display text-[10px] font-bold tracking-[0.12em] uppercase whitespace-nowrap shrink-0"
+          >
+            RECONNECT
+          </button>
+        </div>
+      )}
+
+      {/* Real Confirmation Gate Banner (Mark LVIII safety pattern) */}
+      {confirmRequest && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-label={confirmRequest.title}
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-1.5rem)] max-w-xl"
+        >
+          <div
+            className={`hud-panel-chamfer-sm border px-3.5 py-2.5 font-hud-mono text-[11px] flex flex-wrap items-center justify-between gap-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.75)] ${
+              confirmRequest.danger
+                ? "border-red-400/85 bg-[#22070c]/95 text-red-100"
+                : "border-amber-400/85 bg-[#211503]/95 text-amber-100"
+            }`}
+          >
+            <div className="min-w-0">
+              <span className="font-bold">{confirmRequest.title}: </span>
+              <span>{confirmRequest.detail}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setConfirmRequest(null)}
+                className="px-2.5 py-1 border border-white/30 bg-[#020814]/85 text-white font-display text-[9.5px] font-bold tracking-[0.12em] uppercase"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = confirmRequest.onConfirm;
+                  setConfirmRequest(null);
+                  action();
+                }}
+                className={`hud-btn-cut px-3 py-1 font-display text-[9.5px] font-bold tracking-[0.12em] uppercase ${
+                  confirmRequest.danger
+                    ? "bg-red-500 text-white"
+                    : "bg-amber-400 text-[#040914]"
+                }`}
+              >
+                {confirmRequest.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Transient Notification Banner */}
       {noticeMsg && (
-        <div className="border border-[#00f0ff]/45 bg-[#041d38]/90 px-4 py-2 font-hud-mono text-xs text-[#9ef2ff] flex items-center justify-between gap-3">
-          <span>{noticeMsg}</span>
+        <div className="border border-[#00f0ff]/45 bg-[#041d38]/95 px-3 py-1 font-hud-mono text-[11px] text-[#9ef2ff] flex items-center justify-between gap-3 shrink-0">
+          <span className="truncate">{noticeMsg}</span>
           <button
             type="button"
             onClick={() => setNoticeMsg(null)}
-            className="text-[#00f0ff] hover:text-white"
+            className="text-[#00f0ff] hover:text-white shrink-0"
             aria-label="Dismiss notification"
           >
             <X className="w-3.5 h-3.5" />
@@ -667,625 +1632,1409 @@ export default function App() {
       )}
 
       {/* MAIN CONTENT VIEW */}
-      <main className="flex-1 flex flex-col gap-3">
+      <main className="relative z-10 flex-1 min-h-0 flex flex-col">
         {activeTab === "command" && (
-          <div key="tab-command" className="flex flex-col gap-3">
-            <div className="grid grid-cols-1 lg:grid-cols-[270px_minmax(0,1fr)_260px] gap-3 items-stretch">
-            {/* LEFT COLUMN: Overview & Audio Telemetry */}
-            <aside className="flex flex-col gap-3">
-              <div className="hud-panel hud-panel-chamfer p-4">
-                <div className="flex items-center justify-between border-b border-[#00f0ff]/25 pb-2 mb-3">
-                  <h2 className="font-display text-[11px] font-bold tracking-[0.16em] text-[#00f0ff] uppercase">
-                    System Overview
-                  </h2>
-                  <span className="font-hud-mono text-[10px] text-[#7ab6cc]">
-                    {modelSize.toUpperCase()}
-                  </span>
+          <div
+            key="tab-command"
+            className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-[252px_minmax(0,1.25fr)_286px_258px] 2xl:grid-cols-[268px_minmax(0,1.35fr)_316px_280px] gap-1.5 items-stretch"
+          >
+            {/* COLUMN 1 (LEFT): 01 Systems, 02 Connected Devices, 03 Upcoming Schedule, 04 Important Alerts */}
+            <aside className="flex flex-col gap-1.5 min-h-0">
+              <HudModule
+                index="01"
+                title="Systems"
+                ruler="left"
+                panelStyle={look.panelStyle}
+                className="shrink-0"
+                right={
+                  <button
+                    type="button"
+                    onClick={handleSystemScan}
+                    className="font-hud-mono text-[9.5px] text-[#7ab6cc] hover:text-white"
+                  >
+                    {scanning ? `${scanProgress}%` : "Scan"}
+                  </button>
+                }
+              >
+                <SystemsRingGrid
+                  cpuCores={cpuCores}
+                  memoryPct={memoryPct}
+                  storagePct={storagePct}
+                  healthPct={systemHealthScore}
+                  stopped={status === "stopped"}
+                />
+                <div className="mt-1 pt-1 border-t border-[var(--hud-cyan)]/18 flex items-center justify-between gap-2 font-hud-mono text-[9.5px] text-[#7ab6cc]">
+                  <span>{`PWR ${batteryPct !== null ? `${batteryPct}%` : "AC"}`}</span>
+                  <span>{!online ? "NET OFF" : downlinkMbps !== null ? `${downlinkMbps} Mb/s` : "NET ON"}</span>
+                  <span className="text-[#00ff88] tabular-nums">{formatUptime(uptimeSeconds)}</span>
                 </div>
+              </HudModule>
 
-                <div className="flex items-center justify-between gap-3">
-                  <div className="space-y-2 flex-1 min-w-0 font-hud-mono text-[11.5px]">
-                    <div className="flex justify-between gap-2">
-                      <span className="text-[#7ab6cc]">Preview</span>
+              <HudModule
+                index="02"
+                title="Connected Devices"
+                ruler="left"
+                panelStyle={look.panelStyle}
+                className="shrink-0"
+                right={
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("devices")}
+                    className="font-hud-mono text-[9.5px] text-[#00ff88] hover:text-white tabular-nums"
+                  >
+                    <span>{onlineDevicesCount}</span>
+                    <span>{" ONLINE"}</span>
+                  </button>
+                }
+              >
+                <div className="space-y-0.5">
+                  {devices.slice(0, 7).map((dev) => (
+                    <button
+                      key={dev.id}
+                      type="button"
+                      onClick={() => {
+                        setDevices((prev) =>
+                          prev.map((d) => (d.id === dev.id ? { ...d, online: !d.online } : d))
+                        );
+                      }}
+                      className="w-full px-1 py-0.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--hud-cyan)]/10 transition-colors"
+                      title="Click to toggle Online/Offline"
+                    >
+                      <span className="font-hud-mono text-[10.5px] text-[#d8f8ff] truncate">
+                        {dev.name}
+                      </span>
                       <span
-                        className={`truncate ${
-                          apiMode === "live" && health?.hasApiKey
-                            ? "text-emerald-300"
-                            : apiMode === "static"
-                            ? "text-amber-300"
-                            : "text-white"
+                        className={`font-hud-mono text-[9.5px] shrink-0 ${
+                          dev.online ? "text-[#00ff88]" : "text-[#5f8ca1]"
                         }`}
                       >
-                        {apiMode === "checking"
-                          ? "Checking"
-                          : apiMode === "live"
-                          ? health?.hasApiKey
-                            ? "Active"
-                            : "No Key"
-                          : "No Backend"}
+                        {dev.online ? "Online" : "Offline"}
                       </span>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-[#7ab6cc]">Offline Kit</span>
-                      <span className="text-emerald-300">Ready</span>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-[#7ab6cc]">Max File</span>
-                      <span className="text-white">
-                        {health?.maxUploadMb ?? 25} MB
+                    </button>
+                  ))}
+                </div>
+              </HudModule>
+
+              <HudModule
+                index="03"
+                title="Upcoming Schedule"
+                ruler="left"
+                panelStyle={look.panelStyle}
+                className="shrink-0"
+                right={
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("calendar")}
+                    className="font-hud-mono text-[9px] text-[#7ceeff] hover:text-white uppercase"
+                  >
+                    Calendar
+                  </button>
+                }
+              >
+                <div className="space-y-1">
+                  {schedule.slice(0, 4).map((ev) => (
+                    <button
+                      key={ev.id}
+                      type="button"
+                      onClick={() =>
+                        setSchedule((prev) =>
+                          prev.map((item) =>
+                            item.id === ev.id ? { ...item, done: !item.done } : item
+                          )
+                        )
+                      }
+                      className="w-full flex items-center gap-2 text-left py-0.5 px-1 hover:bg-[var(--hud-cyan)]/10 transition-colors"
+                      title="Click to mark complete"
+                    >
+                      <span className="font-hud-mono text-[10px] text-[var(--hud-cyan)] tabular-nums shrink-0 w-9">
+                        {ev.time}
                       </span>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-[#7ab6cc]">Word Out</span>
-                      <span className="text-[#00f0ff]">.DOCX</span>
-                    </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-[#7ab6cc]">Archive</span>
-                      <span className="text-white">{history.length} saved</span>
-                    </div>
-                  </div>
-                  <RadialGauge percent={pipelinePercent} label={gaugeLabel} sublabel="PROGRESS" />
-                </div>
-              </div>
-
-              <div className="hud-panel hud-panel-chamfer p-4 flex-1">
-                <div className="flex items-center justify-between border-b border-[#00f0ff]/25 pb-2 mb-3">
-                  <h2 className="font-display text-[11px] font-bold tracking-[0.16em] text-[#00f0ff] uppercase">
-                    Audio Telemetry
-                  </h2>
-                  <span className="font-hud-mono text-[10px] text-[#7ab6cc]">
-                    {audioFile ? "LOADED" : "IDLE"}
-                  </span>
-                </div>
-
-                <div className="space-y-2.5 font-hud-mono text-xs">
-                  <div className="flex justify-between gap-2 border-b border-[#00f0ff]/10 pb-1.5">
-                    <span className="text-[#7ab6cc]">Source</span>
-                    <span className="text-white truncate max-w-[140px]" title={activeSourceName || "None"}>
-                      {activeSourceName || "None"}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-2 border-b border-[#00f0ff]/10 pb-1.5">
-                    <span className="text-[#7ab6cc]">File Size</span>
-                    <span className="text-white">
-                      {audioFile ? formatBytes(audioFile.size) : "—"}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-2 border-b border-[#00f0ff]/10 pb-1.5">
-                    <span className="text-[#7ab6cc]">Duration</span>
-                    <span className="text-white">{formatDuration(audioDuration)}</span>
-                  </div>
-                  <div className="flex justify-between gap-2 border-b border-[#00f0ff]/10 pb-1.5">
-                    <span className="text-[#7ab6cc]">Language</span>
-                    <span className="text-[#8ef7ff]">{detectedLanguage}</span>
-                  </div>
-                  <div className="flex justify-between gap-2 border-b border-[#00f0ff]/10 pb-1.5">
-                    <span className="text-[#7ab6cc]">Elapsed</span>
-                    <span className="text-white">
-                      {processingSeconds !== null ? `${processingSeconds.toFixed(2)}s` : "—"}
-                    </span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#7ab6cc]">Word Count</span>
-                    <span className="text-emerald-300">{wordCount.toLocaleString()}</span>
-                  </div>
-                </div>
-
-                <div className="mt-4 pt-3 border-t border-[#00f0ff]/20">
-                  <div className="font-display text-[10px] tracking-[0.14em] text-[#7ab6cc] uppercase mb-2">
-                    Accepted Formats
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5 font-hud-mono text-[11px] text-[#00f0ff]">
-                    {[".MP3", ".WAV", ".M4A", ".OGG", ".FLAC", ".MP4"].map((fmt) => (
-                      <div
-                        key={fmt}
-                        className="text-center py-1 border border-[#00f0ff]/25 bg-[#020814]/65"
-                      >
-                        {fmt}
+                      <div className="min-w-0 leading-tight">
+                        <div
+                          className={`font-hud-mono text-[10.5px] truncate ${
+                            ev.done ? "text-[#6c98ab] line-through" : "text-white"
+                          }`}
+                        >
+                          {ev.title}
+                        </div>
+                        <div className="font-hud-mono text-[9px] text-[#6faec4] truncate">
+                          {ev.subtitle}
+                        </div>
                       </div>
-                    ))}
-                  </div>
+                    </button>
+                  ))}
                 </div>
-              </div>
+              </HudModule>
+
+              <HudModule
+                index="04"
+                title="Important Alerts"
+                ruler="left"
+                panelStyle={look.panelStyle}
+                className="flex-1 min-h-0 flex flex-col overflow-hidden"
+                right={
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("alerts")}
+                    className="font-hud-mono text-[9px] text-[#7ceeff] hover:text-white uppercase"
+                  >
+                    View All
+                  </button>
+                }
+              >
+                <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5">
+                  {unresolvedAlerts.length === 0 ? (
+                    <p className="font-hud-mono text-[10.5px] text-[#00ff88] py-3 text-center">
+                      All alerts resolved.
+                    </p>
+                  ) : (
+                    unresolvedAlerts.slice(0, 3).map((al) => (
+                      <div
+                        key={al.id}
+                        className="px-2 py-1.5 border border-[var(--hud-cyan)]/20 bg-[#00070d]/80 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 leading-tight">
+                          <div className="font-hud-mono text-[10px] text-white truncate">
+                            {al.title}
+                          </div>
+                          <div className="font-hud-mono text-[9px] text-[#7ab6cc] truncate">
+                            {al.detail}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (al.actionLabel === "Run") {
+                              handleSystemScan();
+                              setAlerts((prev) =>
+                                prev.map((a) =>
+                                  a.id === al.id ? { ...a, resolved: true } : a
+                                )
+                              );
+                            } else {
+                              setActiveModal("alerts");
+                            }
+                          }}
+                          className="px-2 py-0.5 border border-[var(--hud-cyan)]/40 bg-[var(--hud-cyan)]/12 text-[#8ef7ff] font-hud-mono text-[9.5px] hover:bg-[var(--hud-cyan)]/24 shrink-0"
+                        >
+                          {al.actionLabel}
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </HudModule>
             </aside>
 
-            {/* CENTER STAGE: Arc Reactor Upload Core + Transcript Terminal */}
-            <section className="flex flex-col gap-3 min-w-0">
-              {/* Upload Core Panel */}
+            {/* COLUMN 2 (MIDDLE): Main Holographic Interface + Acoustic Waveform Bar */}
+            <section className="flex flex-col gap-1.5 min-w-0 min-h-0">
+              {/* Main Core Panel (mirrors MARK 85 / JARVIS AI CORE centerpiece) */}
               <div
                 onDragOver={handleDragOver}
                 onDragLeave={handleDragLeave}
                 onDrop={handleDrop}
-                className={`hud-panel hud-panel-chamfer p-4 transition-all ${
+                className={`hud-panel hud-panel-chamfer hud-core-bg p-3 flex-1 min-h-0 flex flex-col justify-between overflow-hidden transition-all ${
                   isDragOver
-                    ? "border-[#00f0ff] shadow-[0_0_28px_rgba(0,240,255,0.38),inset_0_0_32px_rgba(0,240,255,0.16)]"
+                    ? "border-[#00f0ff] shadow-[0_0_28px_rgba(0,240,255,0.45),inset_0_0_32px_rgba(0,240,255,0.2)]"
                     : ""
                 }`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#00f0ff]/25 pb-2 mb-2">
+                <div className="flex items-start justify-between gap-2 shrink-0">
                   <div>
-                    <h2 className="font-display text-xs font-bold tracking-[0.16em] text-white">
-                      WHISPER AUDIO CORE
+                    <h2 className="font-display text-lg font-extrabold tracking-[0.12em] text-white hud-text-glow leading-none">
+                      {profile.assistantName || "AUDIO // CORE"}
                     </h2>
-                    <p className="font-hud-mono text-[11px] text-[#7ab6cc]">
-                      Live preview runs server-side · Download the Python kit for 100% offline use
-                    </p>
+                    <div className="mt-1 font-hud-mono text-[10px] tracking-[0.16em] text-[#7bc3d8] uppercase">
+                      {`System Diagnostics · ${memories.length} Saved Memories`}
+                    </div>
                   </div>
-                  {audioFile && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (fileInputRef.current) fileInputRef.current.value = "";
-                        applyAudioFile(null);
-                      }}
-                      className="px-2.5 py-1 border border-[#00f0ff]/35 bg-[#020814]/80 font-hud-mono text-[11px] text-[#9be4f8] hover:text-white hover:border-[#00f0ff] flex items-center gap-1"
-                    >
-                      <span className="inline-flex items-center shrink-0">
-                        <X className="w-3 h-3" />
-                      </span>
-                      <span>Remove Audio</span>
-                    </button>
-                  )}
+                  <span className="font-hud-mono text-[10px] text-[#8ef7ff] whitespace-nowrap">
+                    {previewStatusText}
+                  </span>
                 </div>
 
-                {/* Central Arc Reactor Upload Zone */}
-                <ArcReactorCore
-                  busy={status === "transcribing"}
-                  recording={recording}
-                  hasFile={Boolean(audioFile)}
-                  isDragOver={isDragOver}
-                  filename={audioFile?.name}
-                  fileSizeLabel={audioFile ? formatBytes(audioFile.size) : undefined}
-                  onTriggerUpload={() => fileInputRef.current?.click()}
-                />
+                {/* Inner Split: Left 7 Diagnostics Stack + Center Animated Globe */}
+                <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-[164px_minmax(0,1fr)] gap-2 items-center my-1">
+                  <div className="space-y-1.5 font-hud-mono text-[10.5px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setModelSize((prev) =>
+                          prev === "tiny" ? "base" : prev === "base" ? "small" : "tiny"
+                        )
+                      }
+                      className="w-full text-left px-2 py-1 border border-[#00f0ff]/18 bg-[#020a18]/72 hover:border-[#00f0ff]/50 transition-colors"
+                      title="Click to cycle Whisper model size"
+                    >
+                      <div className="flex justify-between gap-1 text-[9.5px] text-[#00f0ff] uppercase">
+                        <span>AI Model</span>
+                        <span className="text-white">{modelSize}</span>
+                      </div>
+                      <div className="text-[9.5px] text-[#7ab6cc] truncate">
+                        Whisper · click to cycle
+                      </div>
+                    </button>
 
-                {/* Loaded Audio Preview Player */}
-                {audioUrl && (
-                  <div className="mb-3 px-3 py-2 border border-[#00f0ff]/25 bg-[#020814]/80 flex items-center gap-3">
-                    <FileAudio className="w-4 h-4 text-[#00f0ff] shrink-0" />
-                    <audio
-                      src={audioUrl}
-                      controls
-                      className="w-full h-8 accent-[#00f0ff]"
-                      aria-label="Audio preview player"
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLanguage((prev) =>
+                          prev === "auto"
+                            ? "en"
+                            : prev === "en"
+                            ? "bn"
+                            : prev === "bn"
+                            ? "hi"
+                            : "auto"
+                        )
+                      }
+                      className="w-full text-left px-2 py-1 border border-[#00f0ff]/18 bg-[#020a18]/72 hover:border-[#00f0ff]/50 transition-colors"
+                      title="Click to cycle language"
+                    >
+                      <div className="flex justify-between gap-1 text-[9.5px] text-[#00f0ff] uppercase">
+                        <span>Language</span>
+                        <span className="text-white truncate">{LANGUAGE_LABELS[language]}</span>
+                      </div>
+                      <div className="text-[9.5px] text-[#7ab6cc]">Click to switch</div>
+                    </button>
+
+                    <div className="px-2 py-1 border border-[#00f0ff]/18 bg-[#020a18]/72">
+                      <div className="flex justify-between gap-1 text-[9.5px] text-[#00f0ff] uppercase">
+                        <span>Voice</span>
+                        <span className={voiceActive || recording ? "text-emerald-300" : "text-white"}>
+                          {voiceActive || recording ? "Listening" : "Ready"}
+                        </span>
+                      </div>
+                      <div className="text-[9.5px] text-[#7ab6cc]">
+                        {settings.speakResponses ? "Responses On" : "Silent Mode"}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal("devices")}
+                      className="w-full text-left px-2 py-1 border border-[#00f0ff]/18 bg-[#020a18]/72 hover:border-[#00f0ff]/50 transition-colors"
+                    >
+                      <div className="flex justify-between gap-1 text-[9.5px] text-[#00f0ff] uppercase">
+                        <span>Connected</span>
+                        <span className="text-white tabular-nums">
+                          <span>{onlineDevicesCount}</span>
+                          <span>{` / ${devices.length}`}</span>
+                        </span>
+                      </div>
+                      <div className="text-[9.5px] text-[#7ab6cc]">Manage apps</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("history")}
+                      className="w-full text-left px-2 py-1 border border-[#00f0ff]/18 bg-[#020a18]/72 hover:border-[#00f0ff]/50 transition-colors"
+                    >
+                      <div className="flex justify-between gap-1 text-[9.5px] text-[#00f0ff] uppercase">
+                        <span>Archive</span>
+                        <span className="text-white tabular-nums">{history.length}</span>
+                      </div>
+                      <div className="text-[9.5px] text-[#7ab6cc]">Saved transcripts</div>
+                    </button>
+
+                    <div className="px-2 py-1 border border-[#00f0ff]/18 bg-[#020a18]/72">
+                      <div className="flex justify-between gap-1 text-[9.5px] text-[#00f0ff] uppercase">
+                        <span>Storage</span>
+                        <span className="text-white tabular-nums">
+                          {storagePct !== null ? `${storagePct}%` : "Local"}
+                        </span>
+                      </div>
+                      <div className="text-[9.5px] text-[#7ab6cc]">Browser quota</div>
+                    </div>
+
+                    <div className="px-2 py-1 border border-[#00f0ff]/18 bg-[#020a18]/72">
+                      <div className="flex justify-between gap-1 text-[9.5px] text-[#00f0ff] uppercase">
+                        <span>Running</span>
+                        <span className="text-emerald-300 tabular-nums">
+                          {formatUptime(uptimeSeconds)}
+                        </span>
+                      </div>
+                      <div className="text-[9.5px] text-[#7ab6cc]">Session uptime</div>
+                    </div>
+                  </div>
+
+                  {/* Center Mark LVIII Arc Core / Reactor Globe / Compact */}
+                  <div className="flex items-center justify-center min-w-0 min-h-0 h-full">
+                    <ArcReactorCore
+                      busy={status === "transcribing"}
+                      progress={decodeProgress}
+                      recording={recording || voiceActive}
+                      speaking={ttsGenerating}
+                      stopped={status === "stopped"}
+                      hasFile={Boolean(audioFile)}
+                      isDragOver={isDragOver}
+                      filename={audioFile?.name}
+                      fileSizeLabel={audioFile ? formatBytes(audioFile.size) : undefined}
+                      onTriggerUpload={() => fileInputRef.current?.click()}
+                      centerStyle={look.centerStyle}
+                      parallax={look.parallax}
+                      assistantLabel={profile.assistantName || "AUDIO // CORE"}
+                      cpuLabel={`${cpuCores}C`}
+                      memoryPct={memoryPct}
+                      storagePct={storagePct}
+                      healthPct={systemHealthScore}
+                      compact
                     />
+                  </div>
+                </div>
+
+                {/* Error Alert if any */}
+                {errorMsg && (
+                  <div
+                    role="alert"
+                    className="mb-1 border border-red-400/70 bg-red-950/55 px-2.5 py-1 font-hud-mono text-[10.5px] text-red-200 truncate shrink-0"
+                  >
+                    {errorMsg}
                   </div>
                 )}
 
-                {/* Compact Options Row matching code (1).md */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mt-1">
-                  <div>
-                    <label
-                      htmlFor="modelSize"
-                      className="block font-hud-mono text-[10.5px] uppercase tracking-[0.14em] text-[#7ab6cc] mb-1"
+                {/* Bottom Status Strip inside Center Panel */}
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#00f0ff]/20 font-hud-mono text-[10px] shrink-0">
+                  <span className="text-[#7ab6cc] uppercase tracking-[0.14em]">
+                    <span>{"STATUS "}</span>
+                    <span
+                      className={
+                        status === "stopped" || status === "error"
+                          ? "text-red-300"
+                          : "text-emerald-300"
+                      }
                     >
-                      Model Size
-                    </label>
-                    <select
-                      id="modelSize"
-                      value={modelSize}
-                      onChange={(e) => setModelSize(e.target.value as ModelSize)}
-                      className="w-full bg-[#020814]/90 border border-[#00f0ff]/40 px-3 py-2 font-hud-mono text-sm text-white focus:outline-none focus:border-[#00f0ff] focus:shadow-[0_0_12px_rgba(0,240,255,0.3)]"
+                      {status === "stopped"
+                        ? "STOPPED"
+                        : status === "transcribing"
+                        ? `DECODING ${decodeProgress}%`
+                        : "ONLINE"}
+                    </span>
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal("stt")}
+                      className="text-[#8ef7ff] hover:text-white"
                     >
-                      <option value="tiny">tiny (Fastest)</option>
-                      <option value="base">base (Default)</option>
-                      <option value="small">small (Best Accuracy)</option>
-                    </select>
+                      Audio Studio
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal("tts")}
+                      className="text-[#8ef7ff] hover:text-white"
+                    >
+                      Voice Studio
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Lower Acoustic Waveform & Mode Bar (mirrors J.A.R.V.I.S. AI CORE / LISTENING) */}
+              <div className="hud-panel hud-panel-chamfer-sm px-3 py-2 shrink-0 grid grid-cols-1 sm:grid-cols-[68px_minmax(0,1fr)_122px] gap-2.5 items-center">
+                <button
+                  type="button"
+                  onClick={toggleVoiceCommand}
+                  className={`mx-auto w-[60px] h-[60px] rounded-full border-2 flex items-center justify-center transition-all shrink-0 ${
+                    status === "stopped"
+                      ? "border-red-500 bg-red-950/60 text-red-200"
+                      : recording || voiceActive
+                      ? "border-red-400 bg-red-950/70 shadow-[0_0_22px_rgba(239,68,68,0.55)] text-red-200"
+                      : "border-[#00f0ff] bg-[radial-gradient(circle,rgba(0,240,255,0.34),rgba(2,14,32,0.94))] shadow-[0_0_22px_rgba(0,240,255,0.45)] text-[#c9f8ff] hover:scale-105"
+                  }`}
+                  aria-label="Toggle voice command"
+                  title="Click for Voice Command"
+                >
+                  {recording || voiceActive ? (
+                    <Square key="bar-stop" className="w-5 h-5" />
+                  ) : (
+                    <Mic key="bar-mic" className="w-5 h-5" />
+                  )}
+                </button>
+
+                <div className="min-w-0 flex flex-col gap-1">
+                  <div className="flex items-center justify-center gap-2 leading-none">
+                    <span className="font-display text-[11px] font-bold tracking-[0.16em] text-white">
+                      AUDIO // CORE
+                    </span>
+                    <span className="font-hud-mono text-[10px] tracking-[0.16em] text-[#00f0ff] tabular-nums">
+                      {acousticHeadline}
+                    </span>
+                  </div>
+                  <WaveformBar
+                    active={status === "transcribing" || ttsGenerating || scanning}
+                    recording={recording || voiceActive}
+                    hasFile={Boolean(audioFile)}
+                    stream={micStream}
+                    heightClass="h-[54px]"
+                  />
+                  {status === "transcribing" && (
+                    <div
+                      className="h-1 w-full bg-[#020814] border border-[#00f0ff]/25 overflow-hidden"
+                      role="progressbar"
+                      aria-valuenow={decodeProgress}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className="h-full w-full bg-gradient-to-r from-[#008ea8] via-[#00f0ff] to-emerald-300 origin-left transition-transform duration-150"
+                        style={{ transform: `scaleX(${decodeProgress / 100})` }}
+                      />
+                    </div>
+                  )}
+                  <div className="text-center font-hud-mono text-[9.5px] text-[#7ab6cc] truncate tabular-nums">
+                    {status === "transcribing"
+                      ? `Decoding audio stream · ${decodeProgress}% complete`
+                      : voiceActive
+                      ? 'Listening… try "Open Calendar", "System Scan", or "Open Studio"'
+                      : recording
+                      ? `Recording microphone · ${formatDuration(recordingSeconds)}`
+                      : "Tap the mic for voice commands, or drop an audio file above"}
+                  </div>
+                </div>
+
+                {/* Vertical 4-Stage Mode List */}
+                <div className="hidden sm:flex flex-col gap-1 font-hud-mono text-[9.5px] uppercase">
+                  {(
+                    [
+                      { id: "listening", label: "Listening" },
+                      { id: "thinking", label: "Thinking" },
+                      { id: "planning", label: "Planning" },
+                      { id: "executing", label: "Executing" },
+                    ] as const
+                  ).map((st) => {
+                    const active = activeStage === st.id && status !== "stopped";
+                    return (
+                      <div
+                        key={st.id}
+                        className={`px-2 py-0.5 border tracking-[0.1em] ${
+                          active
+                            ? "border-[#00f0ff] bg-[#00f0ff]/18 text-white shadow-[0_0_10px_rgba(0,240,255,0.28)]"
+                            : "border-[#00f0ff]/18 bg-[#020814]/65 text-[#6faec4]"
+                        }`}
+                      >
+                        {st.label}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+
+            {/* COLUMN 3 (RIGHT): 05 Active Tasks, 06 Operations, 07 Approvals, 08 Right Now */}
+            <aside className="flex flex-col gap-1.5 min-h-0">
+              <HudModule
+                index="05"
+                title="Active Tasks"
+                ruler="right"
+                panelStyle={look.panelStyle}
+                className="shrink-0"
+                right={
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAddingTask((v) => !v)}
+                      className="px-1.5 py-0.5 border border-[var(--hud-cyan)]/45 bg-[var(--hud-cyan)]/12 text-[#8ef7ff] font-hud-mono text-[9.5px] flex items-center gap-0.5 hover:bg-[var(--hud-cyan)]/24"
+                    >
+                      <Plus className="w-2.5 h-2.5" />
+                      <span>NEW</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal("tasks")}
+                      className="font-hud-mono text-[9.5px] text-[#7ab6cc] hover:text-white"
+                    >
+                      <span>{`All (${tasks.length})`}</span>
+                    </button>
+                  </div>
+                }
+              >
+                {addingTask && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!newTaskTitle.trim()) return;
+                      setTasks((prev) => [
+                        {
+                          id: `tk_${Date.now()}`,
+                          title: newTaskTitle.trim(),
+                          due: "Today",
+                          progress: 0,
+                        },
+                        ...prev,
+                      ]);
+                      setNewTaskTitle("");
+                      setAddingTask(false);
+                      showNotice("Task added.");
+                    }}
+                    className="flex gap-1 mb-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={newTaskTitle}
+                      onChange={(e) => setNewTaskTitle(e.target.value)}
+                      placeholder="New task..."
+                      className="flex-1 min-w-0 bg-[#00070d] border border-[var(--hud-cyan)]/40 px-2 py-0.5 font-hud-mono text-[10.5px] text-white focus:outline-none focus:border-[var(--hud-cyan)]"
+                      autoFocus
+                    />
+                    <button
+                      type="submit"
+                      className="px-2 py-0.5 bg-[var(--hud-cyan)] text-[#000a12] font-hud-mono text-[10px] font-bold"
+                    >
+                      Add
+                    </button>
+                  </form>
+                )}
+
+                <div className="space-y-1.5">
+                  {tasks.slice(0, 4).map((tk) => (
+                    <button
+                      key={tk.id}
+                      type="button"
+                      onClick={() =>
+                        setTasks((prev) =>
+                          prev.map((item) =>
+                            item.id === tk.id
+                              ? { ...item, progress: item.progress >= 100 ? 0 : Math.min(100, item.progress + 15) }
+                              : item
+                          )
+                        )
+                      }
+                      className="w-full text-left block hover:bg-[var(--hud-cyan)]/8 p-0.5 transition-colors"
+                      title="Click to advance progress"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-hud-mono text-[10.5px]">
+                        <span className="text-white truncate">{tk.title}</span>
+                        <span className="text-[var(--hud-cyan)] tabular-nums shrink-0">
+                          {tk.progress}%
+                        </span>
+                      </div>
+                      <div className="mt-0.5 h-1.5 w-full bg-[#00070d] border border-[var(--hud-cyan)]/20 overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-[var(--hud-cyan-mid)] to-[var(--hud-cyan)] transition-[width] duration-200"
+                          style={{ width: `${tk.progress}%` }}
+                        />
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </HudModule>
+
+              <HudModule
+                index="06"
+                title="Current Operations"
+                ruler="right"
+                panelStyle={look.panelStyle}
+                className="shrink-0"
+                right={
+                  <span className="font-hud-mono text-[9.5px] text-[#7ceeff] tabular-nums">
+                    <span>{runningOpsCount}</span>
+                    <span>{" RUNNING"}</span>
+                  </span>
+                }
+              >
+                <div className="space-y-1.5">
+                  {liveOperations.map((op) => (
+                    <div
+                      key={op.id}
+                      className="px-2 py-1.5 border border-[var(--hud-cyan)]/20 bg-[#00070d]/80"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 leading-tight">
+                          <div className="font-hud-mono text-[10.5px] text-white truncate">
+                            {op.title}
+                          </div>
+                          <div className="font-hud-mono text-[9px] text-[#7ab6cc] truncate">
+                            {op.paused ? "Paused" : op.detail}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="font-hud-mono text-[10px] text-[var(--hud-cyan)] tabular-nums">
+                            {op.progress}%
+                          </span>
+                          {op.system && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOperations((prev) =>
+                                  prev.map((item) =>
+                                    item.id === op.id ? { ...item, paused: !item.paused } : item
+                                  )
+                                )
+                              }
+                              className="text-[#8ef7ff] hover:text-white"
+                              aria-label={op.paused ? "Resume operation" : "Pause operation"}
+                            >
+                              {op.paused ? (
+                                <Play className="w-3 h-3" />
+                              ) : (
+                                <Pause className="w-3 h-3" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="mt-1 h-1 w-full bg-[#011521] overflow-hidden">
+                        <div
+                          className={`h-full transition-[width] duration-200 ${
+                            op.paused ? "bg-[#ffb547]/70" : "bg-[var(--hud-cyan)]"
+                          }`}
+                          style={{ width: `${op.progress}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </HudModule>
+
+              <HudModule
+                index="07"
+                title="Needs Approval"
+                ruler="right"
+                panelStyle={look.panelStyle}
+                className="shrink-0"
+                right={
+                  <span className="px-1.5 py-0.2 bg-[#ff3355]/90 text-white font-hud-mono text-[9.5px] font-bold tabular-nums">
+                    {pendingApprovals.length}
+                  </span>
+                }
+              >
+                {pendingApprovals.length === 0 ? (
+                  <p className="font-hud-mono text-[10.5px] text-[#00ff88] py-2 text-center">
+                    No approvals pending.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {pendingApprovals.slice(0, 1).map((ap) => (
+                      <div
+                        key={ap.id}
+                        className="p-2 border border-red-400/35 bg-red-950/20 space-y-1.5"
+                      >
+                        <div className="leading-tight">
+                          <div className="font-hud-mono text-[10.5px] text-white truncate">
+                            {ap.title}
+                          </div>
+                          <div className="font-hud-mono text-[9.5px] text-[#a6c9d6] truncate">
+                            {ap.detail}
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setApprovals((prev) =>
+                                prev.map((item) =>
+                                  item.id === ap.id ? { ...item, status: "approved" } : item
+                                )
+                              );
+                              showNotice(`Approved: ${ap.title}`, true);
+                            }}
+                            className="px-2.5 py-0.5 bg-[var(--hud-cyan)] text-[#000a12] font-hud-mono text-[10px] font-bold hover:brightness-110"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setApprovals((prev) =>
+                                prev.map((item) =>
+                                  item.id === ap.id ? { ...item, status: "declined" } : item
+                                )
+                              );
+                              showNotice(`Declined: ${ap.title}`);
+                            }}
+                            className="px-2.5 py-0.5 border border-[var(--hud-cyan)]/35 bg-[#00070d] text-[#9ad5e8] font-hud-mono text-[10px] hover:text-white"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </HudModule>
+
+              <HudModule
+                index="08"
+                title="Right Now"
+                ruler="right"
+                panelStyle={look.panelStyle}
+                className="flex-1 min-h-0 flex flex-col overflow-hidden"
+              >
+                <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("tasks")}
+                    className="w-full px-2 py-1.5 border border-[#00ff88]/35 bg-emerald-950/20 hover:border-[#00ff88] flex items-center justify-between gap-2 text-left"
+                  >
+                    <div className="min-w-0 leading-tight">
+                      <div className="font-hud-mono text-[10px] text-emerald-200 truncate">
+                        {topTask ? `Next: ${topTask.title}` : "All tasks complete"}
+                      </div>
+                      <div className="font-hud-mono text-[9px] text-[#7ab6cc] truncate">
+                        {topTask ? `${topTask.progress}% · ${topTask.due}` : "Click to add a task"}
+                      </div>
+                    </div>
+                    <ChevronRight className="w-3.5 h-3.5 text-[#00ff88] shrink-0" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleSystemScan}
+                    className="w-full px-2 py-1.5 border border-[var(--hud-cyan)]/25 bg-[#00070d]/75 hover:border-[var(--hud-cyan)] flex items-center justify-between gap-2 text-left"
+                  >
+                    <div className="min-w-0 leading-tight">
+                      <div className="font-hud-mono text-[10px] text-white truncate">
+                        <span>{"System health "}</span>
+                        <span className="tabular-nums">{systemHealthScore}%</span>
+                      </div>
+                      <div className="font-hud-mono text-[9px] text-[#7ab6cc] truncate">
+                        {online ? "Network active · tap to scan" : "Offline mode"}
+                      </div>
+                    </div>
+                    <ChevronRight className="w-3.5 h-3.5 text-[var(--hud-cyan)] shrink-0" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("calendar")}
+                    className="w-full px-2 py-1.5 border border-[var(--hud-cyan)]/25 bg-[#00070d]/75 hover:border-[var(--hud-cyan)] flex items-center justify-between gap-2 text-left"
+                  >
+                    <div className="min-w-0 leading-tight">
+                      <div className="font-hud-mono text-[10px] text-white truncate">
+                        {nextEvent ? `${nextEvent.time} · ${nextEvent.title}` : "Schedule clear"}
+                      </div>
+                      <div className="font-hud-mono text-[9px] text-[#7ab6cc] truncate">
+                        {nextEvent ? nextEvent.subtitle : "Tap to open calendar"}
+                      </div>
+                    </div>
+                    <ChevronRight className="w-3.5 h-3.5 text-[var(--hud-cyan)] shrink-0" />
+                  </button>
+                </div>
+              </HudModule>
+            </aside>
+
+            {/* COLUMN 4 (FAR RIGHT): Quick Actions, Compact Audio-to-Text, Compact Text-to-Audio, Emergency */}
+            <aside className="flex flex-col gap-1.5 min-h-0">
+              {/* Quick Actions */}
+              <HudModule
+                index="09"
+                title="Quick Actions"
+                ruler="right"
+                panelStyle={look.panelStyle}
+                className="space-y-1.5 shrink-0"
+              >
+
+                <button
+                  type="button"
+                  onClick={toggleVoiceCommand}
+                  className={`w-full px-2.5 py-1.5 border transition-colors flex items-center gap-2 font-display text-[10px] font-bold tracking-[0.12em] uppercase text-left whitespace-nowrap ${
+                    voiceActive
+                      ? "border-red-400 bg-red-950/50 text-red-100"
+                      : "border-[#00f0ff]/35 bg-[#020814]/78 text-white hover:border-[#00f0ff] hover:bg-[#00f0ff]/12"
+                  }`}
+                >
+                  <span className="inline-flex items-center shrink-0">
+                    <Mic className="w-3.5 h-3.5 text-[#00f0ff]" />
+                  </span>
+                  <span>{voiceActive ? "Listening..." : "Voice Command"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveModal("calendar")}
+                  className="w-full px-2.5 py-1.5 border border-[#00f0ff]/35 bg-[#020814]/78 hover:border-[#00f0ff] hover:bg-[#00f0ff]/12 transition-colors flex items-center gap-2 font-display text-[10px] font-bold tracking-[0.12em] text-white uppercase text-left whitespace-nowrap"
+                >
+                  <span className="inline-flex items-center shrink-0">
+                    <Calendar className="w-3.5 h-3.5 text-[#00f0ff]" />
+                  </span>
+                  <span>Open Calendar</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleSystemScan}
+                  className="w-full px-2.5 py-1.5 border border-[#00f0ff]/35 bg-[#020814]/78 hover:border-[#00f0ff] hover:bg-[#00f0ff]/12 transition-colors flex items-center gap-2 font-display text-[10px] font-bold tracking-[0.12em] text-white uppercase text-left whitespace-nowrap"
+                >
+                  <span className="inline-flex items-center shrink-0">
+                    <Radar className={`w-3.5 h-3.5 text-[#00f0ff] ${scanning ? "animate-spin" : ""}`} />
+                  </span>
+                  <span>{scanning ? `Scanning ${scanProgress}%` : "System Scan"}</span>
+                </button>
+              </HudModule>
+
+              {/* 10 Audio-to-Text Compact Module */}
+              <HudModule
+                index="10"
+                title="Audio-to-Text"
+                ruler="right"
+                panelStyle={look.panelStyle}
+                className="space-y-1.5 flex-1 min-h-0 flex flex-col justify-between overflow-hidden"
+                right={
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("stt")}
+                    className="text-[#8ef7ff] hover:text-white inline-flex items-center gap-0.5 font-hud-mono text-[9.5px] whitespace-nowrap"
+                    title="Open full Audio-to-Text Studio"
+                  >
+                    <span>Full</span>
+                    <Maximize2 className="w-2.5 h-2.5" />
+                  </button>
+                }
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex-1 min-w-0 px-2 py-1 border border-[var(--hud-cyan)]/35 bg-[#00070d]/85 text-left font-hud-mono text-[10px] text-[#dff6ff] hover:border-[var(--hud-cyan)] flex items-center gap-1.5 truncate"
+                    >
+                      <Upload className="w-3 h-3 text-[var(--hud-cyan)] shrink-0" />
+                      <span className="truncate">
+                        {audioFile ? audioFile.name : "Select audio file"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleRecording}
+                      className={`px-2 py-1 border shrink-0 ${
+                        recording
+                          ? "border-[#00ff88] bg-emerald-950/60 text-[#d8ffec]"
+                          : "border-[var(--hud-cyan)]/35 bg-[#00070d] text-[var(--hud-cyan)] hover:border-[var(--hud-cyan)]"
+                      }`}
+                      aria-label={recording ? "Stop recording" : "Record microphone"}
+                    >
+                      {recording ? <Square className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                    </button>
                   </div>
 
-                  <div>
-                    <label
-                      htmlFor="languageSelect"
-                      className="block font-hud-mono text-[10.5px] uppercase tracking-[0.14em] text-[#7ab6cc] mb-1"
-                    >
-                      Language
-                    </label>
+                  <div className="grid grid-cols-2 gap-1 font-hud-mono text-[10px]">
                     <select
-                      id="languageSelect"
+                      value={modelSize}
+                      onChange={(e) => setModelSize(e.target.value as ModelSize)}
+                      aria-label="Whisper model size"
+                      className="bg-[#00070d] border border-[var(--hud-cyan)]/30 px-1.5 py-0.5 text-white focus:outline-none focus:border-[var(--hud-cyan)]"
+                    >
+                      <option value="tiny">tiny</option>
+                      <option value="base">base</option>
+                      <option value="small">small</option>
+                    </select>
+                    <select
                       value={language}
                       onChange={(e) => {
                         const code = e.target.value as LanguageCode;
                         setLanguage(code);
                         if (!transcript) setDetectedLanguage(LANGUAGE_LABELS[code]);
                       }}
-                      className="w-full bg-[#020814]/90 border border-[#00f0ff]/40 px-3 py-2 font-hud-mono text-sm text-white focus:outline-none focus:border-[#00f0ff] focus:shadow-[0_0_12px_rgba(0,240,255,0.3)]"
+                      aria-label="Audio language"
+                      className="bg-[#00070d] border border-[var(--hud-cyan)]/30 px-1.5 py-0.5 text-white focus:outline-none focus:border-[var(--hud-cyan)]"
                     >
-                      <option value="auto">Auto-Detect</option>
-                      <option value="en">English</option>
-                      <option value="bn">Bengali</option>
-                      <option value="hi">Hindi</option>
+                      <option value="auto">Auto</option>
+                      <option value="en">EN</option>
+                      <option value="bn">BN</option>
+                      <option value="hi">HI</option>
                     </select>
                   </div>
-
-                  <div>
-                    <span className="block font-hud-mono text-[10.5px] uppercase tracking-[0.14em] text-[#7ab6cc] mb-1">
-                      Timestamps
-                    </span>
-                    <label
-                      htmlFor="timestampsToggle"
-                      className="h-[38px] w-full flex items-center gap-2.5 px-3 bg-[#020814]/90 border border-[#00f0ff]/40 cursor-pointer select-none hover:border-[#00f0ff] transition-colors"
-                    >
-                      <input
-                        id="timestampsToggle"
-                        type="checkbox"
-                        checked={includeTimestamps}
-                        onChange={(e) => setIncludeTimestamps(e.target.checked)}
-                        className="w-4 h-4 accent-[#00f0ff]"
-                      />
-                      <span className="font-hud-mono text-xs text-white whitespace-nowrap">
-                        Include Timestamps
-                      </span>
-                    </label>
-                  </div>
                 </div>
 
-                {/* Primary Action Button */}
-                <button
-                  type="button"
-                  onClick={handleTranscribe}
-                  disabled={!audioFile || status === "transcribing" || recording}
-                  className="hud-btn-cut mt-3 w-full py-3.5 px-5 bg-gradient-to-r from-[#008ea8] via-[#00f0ff] to-[#008ea8] text-[#021020] font-display text-xs sm:text-sm font-extrabold tracking-[0.16em] uppercase flex items-center justify-center gap-2.5 shadow-[0_0_24px_rgba(0,240,255,0.45)] hover:brightness-110 transition-all disabled:opacity-45 disabled:cursor-not-allowed"
-                >
-                  <span className="inline-flex items-center justify-center shrink-0">
-                    {status === "transcribing" ? (
-                      <span
-                        key="spinner"
-                        className="w-4 h-4 rounded-full border-2 border-[#021020]/30 border-t-[#021020] animate-spin"
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                  </span>
-                  <span>
-                    {status === "transcribing"
-                      ? "DECODING AUDIO STREAM..."
-                      : "INITIALIZE TRANSCRIPTION"}
-                  </span>
-                </button>
-
-                {errorMsg && (
-                  <div
-                    role="alert"
-                    className="mt-3 border border-red-400/70 bg-red-950/45 px-3.5 py-2.5 font-hud-mono text-xs text-red-200"
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={handleTranscribe}
+                    disabled={!audioFile || status === "transcribing" || status === "stopped" || recording}
+                    className="hud-btn-cut relative overflow-hidden w-full py-1.5 px-2 bg-[var(--hud-cyan)] text-[#000a12] font-display text-[9.5px] font-extrabold tracking-[0.12em] uppercase disabled:opacity-50 whitespace-nowrap"
                   >
-                    {errorMsg}
-                  </div>
-                )}
-              </div>
+                    {status === "transcribing" && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-0 bg-white/30 origin-left transition-transform duration-150"
+                        style={{ transform: `scaleX(${decodeProgress / 100})` }}
+                      />
+                    )}
+                    <span className="relative tabular-nums">
+                      {status === "transcribing" ? `DECODING ${decodeProgress}%` : "TRANSCRIBE"}
+                    </span>
+                  </button>
 
-              {/* Lower Transcript Terminal Panel */}
-              <div className="hud-panel hud-panel-chamfer p-4 flex-1 flex flex-col gap-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#00f0ff]/25 pb-2">
-                  <span className="font-display text-[11px] font-bold tracking-[0.16em] text-[#00f0ff] uppercase">
-                    Transcript Terminal
-                  </span>
-                  <span className="font-hud-mono text-[11px] text-[#7ab6cc]">
-                    {wordCount.toLocaleString()} words · {charCount.toLocaleString()} chars
-                  </span>
-                </div>
-
-                <WaveformBar
-                  active={status === "transcribing"}
-                  recording={recording}
-                  hasFile={Boolean(audioFile)}
-                  stream={micStream}
-                />
-
-                <textarea
-                  value={transcript}
-                  onChange={(e) => setTranscript(e.target.value)}
-                  placeholder="Transcribed text appears here. Review or edit anything before copying or downloading your formatted Microsoft Word (.docx) document."
-                  className="flex-1 min-h-[165px] w-full bg-[#020814]/90 border border-[#00f0ff]/35 p-3.5 font-hud-mono text-[13.5px] leading-relaxed text-[#e6f9ff] placeholder:text-[#4e8599] focus:outline-none focus:border-[#00f0ff] focus:shadow-[0_0_16px_rgba(0,240,255,0.22)] resize-y"
-                  spellCheck
-                />
-
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span className="font-hud-mono text-[11px] text-[#7ab6cc]">
-                    Editable output · ready for Word (.docx)
-                  </span>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleCopyText()}
-                      disabled={!transcript.trim()}
-                      className="hud-btn-cut px-4 py-2 border border-[#00f0ff]/45 bg-[#00f0ff]/10 text-[#00f0ff] font-display text-[11px] font-bold tracking-[0.12em] uppercase flex items-center gap-1.5 hover:bg-[#00f0ff]/20 transition-colors disabled:opacity-40 whitespace-nowrap"
-                    >
-                      <span className="inline-flex items-center shrink-0">
-                        {copied ? <Check key="copy-ok" className="w-3.5 h-3.5" /> : <Copy key="copy-ic" className="w-3.5 h-3.5" />}
-                      </span>
-                      <span>{copied ? "COPIED" : "COPY TEXT"}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleExportTxt}
-                      disabled={!transcript.trim()}
-                      className="hud-btn-cut px-3.5 py-2 border border-[#00f0ff]/35 bg-[#020814]/85 text-[#dff6ff] font-display text-[11px] font-bold tracking-[0.12em] uppercase flex items-center gap-1.5 hover:border-[#00f0ff] transition-colors disabled:opacity-40 whitespace-nowrap"
-                    >
-                      <span className="inline-flex items-center shrink-0">
-                        <FileText className="w-3.5 h-3.5" />
-                      </span>
-                      <span>.TXT</span>
-                    </button>
-
+                  <div className="flex items-center justify-between gap-1 font-hud-mono text-[9.5px] text-[#7ab6cc]">
+                    <span className="truncate">
+                      {transcript
+                        ? `${transcript.trim().split(/\s+/).length} words ready`
+                        : "Ready for audio"}
+                    </span>
                     <button
                       type="button"
                       onClick={() => handleExportDocx()}
                       disabled={!transcript.trim() || exportingDocx}
-                      className="hud-btn-cut px-4 py-2 bg-gradient-to-r from-[#0097b2] via-[#00f0ff] to-[#0097b2] text-[#031224] font-display text-[11px] font-extrabold tracking-[0.13em] uppercase flex items-center gap-1.5 shadow-[0_0_18px_rgba(0,240,255,0.4)] hover:brightness-110 transition-all disabled:opacity-40 whitespace-nowrap"
+                      className="text-[var(--hud-cyan)] hover:text-white disabled:opacity-35 shrink-0"
                     >
-                      <span className="inline-flex items-center shrink-0">
-                        <Download className="w-3.5 h-3.5" />
-                      </span>
-                      <span>{exportingDocx ? "BUILDING..." : "DOWNLOAD .DOCX"}</span>
+                      .DOCX
                     </button>
                   </div>
                 </div>
-              </div>
-            </section>
+              </HudModule>
 
-            {/* RIGHT COLUMN: Quick Actions, Pipeline, Recent History & Reset */}
-            <aside className="flex flex-col gap-3">
-              <div className="hud-panel hud-panel-chamfer p-4 space-y-2.5">
-                <div className="border-b border-[#00f0ff]/25 pb-2 font-display text-[11px] font-bold tracking-[0.16em] text-[#00f0ff] uppercase">
-                  Quick Actions
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="w-full px-3 py-2.5 border border-[#00f0ff]/35 bg-[#020814]/75 hover:border-[#00f0ff] hover:bg-[#00f0ff]/10 transition-colors flex items-center gap-2.5 font-display text-[11px] font-bold tracking-[0.12em] text-white uppercase text-left"
-                >
-                  <span className="inline-flex items-center shrink-0">
-                    <Upload className="w-4 h-4 text-[#00f0ff] shrink-0" />
-                  </span>
-                  <span>UPLOAD AUDIO</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={toggleRecording}
-                  className={`w-full px-3 py-2.5 border transition-colors flex items-center gap-2.5 font-display text-[11px] font-bold tracking-[0.12em] uppercase text-left ${
-                    recording
-                      ? "border-red-400 bg-red-950/50 text-red-100"
-                      : "border-[#00f0ff]/35 bg-[#020814]/75 text-white hover:border-[#00f0ff] hover:bg-[#00f0ff]/10"
-                  }`}
-                >
-                  <span className="inline-flex items-center shrink-0">
-                    {recording ? (
-                      <Square key="rec-stop" className="w-4 h-4 text-red-300 shrink-0" />
-                    ) : (
-                      <Mic key="rec-start" className="w-4 h-4 text-[#00f0ff] shrink-0" />
-                    )}
-                  </span>
-                  <span>{recording ? `STOP (${formatDuration(recordingSeconds)})` : "RECORD MIC"}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("python")}
-                  className="w-full px-3 py-2.5 border border-[#00f0ff]/35 bg-[#020814]/75 hover:border-[#00f0ff] hover:bg-[#00f0ff]/10 transition-colors flex items-center gap-2.5 font-display text-[11px] font-bold tracking-[0.12em] text-white uppercase text-left"
-                >
-                  <span className="inline-flex items-center shrink-0">
-                    <FileCode2 className="w-4 h-4 text-[#00f0ff] shrink-0" />
-                  </span>
-                  <span>INSPECT PYTHON CODE</span>
-                </button>
-              </div>
-
-              <div className="hud-panel hud-panel-chamfer p-4 space-y-2">
-                <div className="border-b border-[#00f0ff]/25 pb-2 font-display text-[11px] font-bold tracking-[0.16em] text-[#00f0ff] uppercase">
-                  Pipeline Status
-                </div>
-
-                {[
-                  {
-                    label: "01. Audio Input",
-                    state: audioFile ? "READY" : recording ? "RECORDING" : "IDLE",
-                    done: Boolean(audioFile),
-                    active: recording,
-                  },
-                  {
-                    label: "02. Transcription",
-                    state:
-                      status === "transcribing"
-                        ? "RUNNING"
-                        : transcript
-                        ? "DONE"
-                        : status === "error"
-                        ? "ERROR"
-                        : "IDLE",
-                    done: Boolean(transcript),
-                    active: status === "transcribing",
-                  },
-                  {
-                    label: "03. Formatting",
-                    state: includeTimestamps ? "MM:SS" : "PARAGRAPH",
-                    done: Boolean(transcript),
-                    active: false,
-                  },
-                  {
-                    label: "04. Word .DOCX",
-                    state: exportingDocx ? "BUILDING" : transcript ? "READY" : "WAIT",
-                    done: Boolean(transcript) && !exportingDocx,
-                    active: exportingDocx,
-                  },
-                ].map((step) => (
-                  <div
-                    key={step.label}
-                    className={`px-2.5 py-2 border font-hud-mono text-xs flex items-center justify-between gap-2 ${
-                      step.active
-                        ? "border-[#00f0ff] bg-[#00f0ff]/15 text-white"
-                        : step.done
-                        ? "border-emerald-400/50 bg-emerald-950/25 text-emerald-200"
-                        : "border-[#00f0ff]/18 bg-[#020814]/55 text-[#88c4d9]"
-                    }`}
+              {/* 11 Text-to-Audio Compact Module */}
+              <HudModule
+                index="11"
+                title="Text-to-Audio"
+                ruler="right"
+                panelStyle={look.panelStyle}
+                className="space-y-1.5 flex-1 min-h-0 flex flex-col justify-between overflow-hidden"
+                right={
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("tts")}
+                    className="text-[#8ef7ff] hover:text-white inline-flex items-center gap-0.5 font-hud-mono text-[9.5px] whitespace-nowrap"
+                    title="Open full Text-to-Audio Studio"
                   >
-                    <span className="truncate">{step.label}</span>
-                    <span className="text-[10.5px] shrink-0">{step.state}</span>
-                  </div>
-                ))}
-              </div>
+                    <span>Full</span>
+                    <Maximize2 className="w-2.5 h-2.5" />
+                  </button>
+                }
+              >
+                <div className="space-y-1.5 flex-1 min-h-0 flex flex-col">
+                  <textarea
+                    value={ttsText}
+                    onChange={(e) => setTtsText(e.target.value.slice(0, 5000))}
+                    placeholder="Type text to speak..."
+                    className="flex-1 min-h-[40px] w-full bg-[#00070d]/90 border border-[var(--hud-cyan)]/30 px-2 py-1 font-hud-mono text-[10.5px] text-[#e6f9ff] placeholder:text-[#4e8599] focus:outline-none focus:border-[var(--hud-cyan)] resize-none"
+                  />
 
-              <div className="hud-panel hud-panel-chamfer p-4 flex-1 flex flex-col gap-2">
-                <div className="flex items-center justify-between border-b border-[#00f0ff]/25 pb-2">
-                  <span className="font-display text-[11px] font-bold tracking-[0.16em] text-[#00f0ff] uppercase">
-                    Recent Files
-                  </span>
-                  {history.length > 0 && (
+                  <div className="grid grid-cols-2 gap-1 font-hud-mono text-[10px] shrink-0">
+                    <select
+                      value={ttsVoice}
+                      onChange={(e) => setTtsVoice(e.target.value)}
+                      aria-label="TTS voice"
+                      className="bg-[#00070d] border border-[var(--hud-cyan)]/30 px-1.5 py-0.5 text-white focus:outline-none focus:border-[var(--hud-cyan)]"
+                    >
+                      <option value="Kore">Kore</option>
+                      <option value="Zephyr">Zephyr</option>
+                      <option value="Puck">Puck</option>
+                      <option value="Charon">Charon</option>
+                      <option value="Fenrir">Fenrir</option>
+                    </select>
+                    <select
+                      value={ttsLanguage}
+                      onChange={(e) => setTtsLanguage(e.target.value)}
+                      aria-label="TTS language"
+                      className="bg-[#00070d] border border-[var(--hud-cyan)]/30 px-1.5 py-0.5 text-white focus:outline-none focus:border-[var(--hud-cyan)]"
+                    >
+                      <option value="en-US">en-US</option>
+                      <option value="bn-BD">bn-BD</option>
+                      <option value="hi-IN">hi-IN</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-1 shrink-0">
+                  <div className="flex items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => setActiveTab("history")}
-                      className="font-hud-mono text-[10.5px] text-[#7ceeff] hover:text-white"
+                      onClick={handleGenerateTts}
+                      disabled={!ttsText.trim() || ttsGenerating || status === "stopped"}
+                      className="hud-btn-cut flex-1 py-1.5 px-2 bg-[var(--hud-cyan)] text-[#000a12] font-display text-[9.5px] font-extrabold tracking-[0.12em] uppercase disabled:opacity-50 whitespace-nowrap"
                     >
-                      View All
+                      {ttsGenerating ? "SYNTH..." : "GENERATE"}
                     </button>
-                  )}
-                </div>
-
-                {history.length === 0 ? (
-                  <p className="font-hud-mono text-xs text-[#6faec4] py-4 text-center">
-                    No completed transcripts yet.
-                  </p>
-                ) : (
-                  <div className="space-y-1.5">
-                    {history.slice(0, 3).map((rec) => (
-                      <button
-                        key={rec.id}
-                        type="button"
-                        onClick={() => {
-                          setTranscript(rec.transcript);
-                          setActiveSourceName(rec.filename);
-                          setDetectedLanguage(rec.detectedLanguage);
-                          setModelSize(rec.modelSize);
-                          setIncludeTimestamps(rec.includeTimestamps);
-                          setProcessingSeconds(rec.processingSeconds);
-                          setStatus("complete");
-                          showNotice(`Loaded ${rec.filename} from archive.`);
-                        }}
-                        className="w-full text-left px-2.5 py-2 border border-[#00f0ff]/20 bg-[#020814]/65 hover:border-[#00f0ff]/60 transition-colors"
-                      >
-                        <div className="font-hud-mono text-xs text-white truncate">
-                          {rec.filename}
-                        </div>
-                        <div className="font-hud-mono text-[10.5px] text-[#7ab6cc]">
-                          {rec.wordCount} words · {rec.detectedLanguage}
-                        </div>
-                      </button>
-                    ))}
+                    <button
+                      type="button"
+                      onClick={handleDownloadTtsWav}
+                      disabled={!ttsAudioUrl}
+                      className="hud-btn-cut px-2 py-1.5 border border-[var(--hud-cyan)]/45 bg-[var(--hud-cyan)]/12 text-[#8ef7ff] font-hud-mono text-[9.5px] disabled:opacity-35"
+                      title="Download WAV"
+                    >
+                      .WAV
+                    </button>
                   </div>
-                )}
-              </div>
+                  {ttsError ? (
+                    <div className="font-hud-mono text-[9px] text-red-300 truncate">{ttsError}</div>
+                  ) : ttsAudioUrl ? (
+                    <audio
+                      key={ttsAudioUrl}
+                      src={ttsAudioUrl}
+                      controls
+                      className="w-full h-6 accent-[var(--hud-cyan)]"
+                    />
+                  ) : null}
+                </div>
+              </HudModule>
 
-              <div className="hud-panel hud-panel-chamfer p-3.5">
+              {/* 12 Emergency Controls */}
+              <HudModule
+                index="12"
+                title="Emergency"
+                ruler="right"
+                accent="red"
+                panelStyle={look.panelStyle}
+                className="space-y-1.5 shrink-0"
+                right={<AlertTriangle className="w-3 h-3 text-[#ff3355]" />}
+              >
                 <button
                   type="button"
-                  onClick={handleReset}
-                  className="hud-btn-cut w-full py-2.5 px-4 border border-red-500/75 bg-gradient-to-r from-red-900/65 via-red-700/70 to-red-900/65 text-white font-display text-[11px] font-bold tracking-[0.14em] uppercase flex items-center justify-center gap-2 hover:brightness-115 transition-all"
+                  onClick={handleEmergencyStop}
+                  className="hud-btn-cut w-full py-2 px-3 border border-red-400/80 bg-gradient-to-r from-red-800 via-red-600 to-red-800 text-white font-display text-[10.5px] font-extrabold tracking-[0.14em] uppercase flex items-center justify-center gap-1.5 shadow-[0_0_16px_rgba(255,51,85,0.42)] hover:brightness-110 transition-all whitespace-nowrap"
                 >
                   <span className="inline-flex items-center shrink-0">
-                    <RotateCcw className="w-3.5 h-3.5" />
+                    <Power className="w-3.5 h-3.5" />
                   </span>
-                  <span>{status === "transcribing" ? "ABORT & RESET" : "RESET WORKSPACE"}</span>
+                  <span>Emergency Stop</span>
                 </button>
-              </div>
-            </aside>
-            </div>
 
-            {/* Text To Audio Section inside Command Center */}
-            <TextToAudioView
-              key="command-tts"
-              initialTranscript={transcript}
-              onNotify={showNotice}
-            />
+                <button
+                  type="button"
+                  onClick={handleTakeControl}
+                  className="hud-btn-cut w-full py-1.5 px-3 border border-[var(--hud-cyan)]/60 bg-gradient-to-r from-[#064e7c] via-[#0284c7] to-[#064e7c] text-white font-display text-[10px] font-bold tracking-[0.14em] uppercase flex items-center justify-center gap-1.5 hover:brightness-110 transition-all whitespace-nowrap"
+                >
+                  <span className="inline-flex items-center shrink-0">
+                    <Shield className="w-3.5 h-3.5" />
+                  </span>
+                  <span>{status === "stopped" ? "Resume Control" : "Take Control"}</span>
+                </button>
+              </HudModule>
+            </aside>
           </div>
         )}
 
         {activeTab === "python" && (
-          <PythonKitView
-            key="tab-python"
-            onDownloadZip={handleDownloadPythonZip}
-            downloadingZip={downloadingZip}
-          />
+          <div key="tab-python-wrap" className="flex-1 min-h-0 overflow-y-auto pr-1">
+            <PythonKitView
+              key="tab-python"
+              onDownloadZip={handleDownloadPythonZip}
+              downloadingZip={downloadingZip}
+            />
+          </div>
         )}
 
         {activeTab === "guide" && (
-          <InstallGuideView
-            key="tab-guide"
-            onDownloadZip={handleDownloadPythonZip}
-            downloadingZip={downloadingZip}
-          />
+          <div key="tab-guide-wrap" className="flex-1 min-h-0 overflow-y-auto pr-1">
+            <InstallGuideView
+              key="tab-guide"
+              onDownloadZip={handleDownloadPythonZip}
+              downloadingZip={downloadingZip}
+            />
+          </div>
         )}
 
         {activeTab === "history" && (
-          <HistoryView
-            key="tab-history"
-            records={history}
-            onLoadRecord={(rec) => {
-              setTranscript(rec.transcript);
-              setActiveSourceName(rec.filename);
-              setDetectedLanguage(rec.detectedLanguage);
-              setModelSize(rec.modelSize);
-              setIncludeTimestamps(rec.includeTimestamps);
-              setProcessingSeconds(rec.processingSeconds);
-              setStatus("complete");
-              setActiveTab("command");
-              showNotice(`Loaded ${rec.filename} into Command Center.`);
-            }}
-            onCopyRecord={(rec) => handleCopyText(rec.transcript)}
-            onExportRecordDocx={(rec) =>
-              handleExportDocx({
-                transcript: rec.transcript,
-                filename: rec.filename,
-                detectedLanguage: rec.detectedLanguage,
-                modelSize: rec.modelSize,
-                includeTimestamps: rec.includeTimestamps,
-              })
-            }
-            onDeleteRecord={(id) => {
-              setHistory((prev) => prev.filter((item) => item.id !== id));
-              showNotice("Entry removed from archive.");
-            }}
-            onClearAll={() => {
-              setHistory([]);
-              showNotice("Local archive cleared.");
-            }}
-          />
+          <div key="tab-history-wrap" className="flex-1 min-h-0 overflow-y-auto pr-1">
+            <HistoryView
+              key="tab-history"
+              records={history}
+              onLoadRecord={(rec) => {
+                setTranscript(rec.transcript);
+                setActiveSourceName(rec.filename);
+                setDetectedLanguage(rec.detectedLanguage);
+                setModelSize(rec.modelSize);
+                setIncludeTimestamps(rec.includeTimestamps);
+                setProcessingSeconds(rec.processingSeconds);
+                setStatus("complete");
+                setActiveTab("command");
+                setActiveModal("stt");
+                showNotice(`Loaded ${rec.filename}.`);
+              }}
+              onCopyRecord={(rec) => handleCopyText(rec.transcript)}
+              onExportRecordDocx={(rec) =>
+                handleExportDocx({
+                  transcript: rec.transcript,
+                  filename: rec.filename,
+                  detectedLanguage: rec.detectedLanguage,
+                  modelSize: rec.modelSize,
+                  includeTimestamps: rec.includeTimestamps,
+                })
+              }
+              onDeleteRecord={(id) => {
+                const removed = history.find((item) => item.id === id);
+                setHistory((prev) => prev.filter((item) => item.id !== id));
+                if (removed) {
+                  pushUndo(`Delete "${removed.filename}"`, () =>
+                    setHistory((prev) => [removed, ...prev])
+                  );
+                }
+                showNotice("Entry removed.");
+              }}
+              onClearAll={() => {
+                if (history.length === 0) return;
+                const snapshot = [...history];
+                setConfirmRequest({
+                  title: "Clear transcript archive",
+                  detail: `Remove all ${snapshot.length} saved transcript record(s)?`,
+                  confirmLabel: "Clear All",
+                  danger: true,
+                  onConfirm: () => {
+                    setHistory([]);
+                    pushUndo("Clear transcript archive", () => setHistory(snapshot));
+                    showNotice("Local archive cleared.");
+                  },
+                });
+              }}
+            />
+          </div>
         )}
       </main>
 
-      {/* BOTTOM HUD BAR (clean, real controls only) */}
-      <footer className="hud-panel hud-panel-chamfer px-4 py-2 flex flex-wrap items-center justify-between gap-3 font-hud-mono text-xs text-[#7ab6cc]">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="font-display text-[10.5px] tracking-[0.14em] text-[#00f0ff] whitespace-nowrap">
-            AUDIO // CORE
-          </span>
-          <span className="truncate">
-            Bundle: Flask + OpenAI Whisper + python-docx
-          </span>
-        </div>
+      {/* MARK LVIII BOTTOM DOCK */}
+      <div className="relative z-10 shrink-0">
+        <MarkDock
+          version={APP_VERSION}
+          weather={weather}
+          online={online}
+          networkLabel={networkLabel}
+          activeModal={activeModal}
+          onOpenModal={setActiveModal}
+          recording={recording}
+          voiceActive={voiceActive}
+          onToggleTalk={toggleVoiceCommand}
+          settings={settings}
+          onToggleAutoApprove={() =>
+            setSettings((prev) => ({ ...prev, autoApprove: !prev.autoApprove }))
+          }
+          onToggleSpeak={() =>
+            setSettings((prev) => ({ ...prev, speakResponses: !prev.speakResponses }))
+          }
+          onToggleFreeHand={() =>
+            setSettings((prev) => {
+              const next = !prev.freeHand;
+              showNotice(next ? "Free Hand mode enabled." : "Free Hand mode disabled.");
+              return { ...prev, freeHand: next };
+            })
+          }
+          onlineDevicesCount={onlineDevicesCount}
+        />
+      </div>
 
-        <button
-          type="button"
-          onClick={toggleRecording}
-          className={`hud-btn-cut px-4 py-1.5 border font-display text-[10.5px] font-bold tracking-[0.14em] uppercase flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-            recording
-              ? "border-red-400 bg-red-500/20 text-red-100"
-              : "border-[#00f0ff]/60 bg-[#00f0ff]/12 text-[#8ef7ff] hover:bg-[#00f0ff]/24"
-          }`}
-        >
-          <span className="inline-flex items-center shrink-0">
-            {recording ? <Square key="ftr-stop" className="w-3 h-3" /> : <Mic key="ftr-mic" className="w-3 h-3" />}
-          </span>
-          <span>
-            {recording ? `STOP RECORDING (${formatDuration(recordingSeconds)})` : "SPEAK TO TRANSCRIBE"}
-          </span>
-        </button>
-
-        <span className="whitespace-nowrap">
-          Local Setup: <span className="text-white">http://127.0.0.1:5000</span>
-        </span>
-      </footer>
+      {/* All Interactive HUD Modals */}
+      <CommandModals
+        activeModal={activeModal}
+        onClose={() => setActiveModal(null)}
+        schedule={schedule}
+        onAddEvent={(time, title, subtitle) => {
+          setSchedule((prev) =>
+            [...prev, { id: `ev_${Date.now()}`, time, title, subtitle }].sort((a, b) =>
+              a.time.localeCompare(b.time)
+            )
+          );
+          showNotice("Calendar event added.");
+        }}
+        onToggleEvent={(id) =>
+          setSchedule((prev) =>
+            prev.map((ev) => (ev.id === id ? { ...ev, done: !ev.done } : ev))
+          )
+        }
+        onDeleteEvent={(id) => {
+          const removed = schedule.find((ev) => ev.id === id);
+          setSchedule((prev) => prev.filter((ev) => ev.id !== id));
+          if (removed) {
+            pushUndo(`Remove event "${removed.title}"`, () =>
+              setSchedule((prev) =>
+                [...prev, removed].sort((a, b) => a.time.localeCompare(b.time))
+              )
+            );
+          }
+        }}
+        alerts={alerts}
+        onRunAlertAction={(al) => {
+          if (al.actionLabel === "Run") {
+            handleSystemScan();
+          }
+          setAlerts((prev) =>
+            prev.map((item) => (item.id === al.id ? { ...item, resolved: true } : item))
+          );
+          showNotice(`Action completed for: ${al.title}`);
+        }}
+        onResolveAlert={(id) => {
+          const target = alerts.find((item) => item.id === id);
+          setAlerts((prev) =>
+            prev.map((item) => (item.id === id ? { ...item, resolved: true } : item))
+          );
+          if (target && !target.resolved) {
+            pushUndo(`Dismiss alert "${target.title}"`, () =>
+              setAlerts((prev) =>
+                prev.map((item) => (item.id === id ? { ...item, resolved: false } : item))
+              )
+            );
+          }
+        }}
+        onClearResolvedAlerts={() => {
+          const resolvedSnapshot = alerts.filter((a) => a.resolved);
+          if (resolvedSnapshot.length === 0) return;
+          setConfirmRequest({
+            title: "Clear resolved alerts",
+            detail: `Remove ${resolvedSnapshot.length} resolved alert(s)?`,
+            confirmLabel: "Clear",
+            onConfirm: () => {
+              const prevSnapshot = [...alerts];
+              setAlerts((prev) => prev.filter((item) => !item.resolved));
+              pushUndo("Clear resolved alerts", () => setAlerts(prevSnapshot));
+              showNotice("Resolved alerts cleared.");
+            },
+          });
+        }}
+        tasks={tasks}
+        onAddTask={(title, due) => {
+          setTasks((prev) => [{ id: `tk_${Date.now()}`, title, due, progress: 0 }, ...prev]);
+          showNotice("Task created.");
+        }}
+        onUpdateTaskProgress={(id, progress) =>
+          setTasks((prev) =>
+            prev.map((item) => (item.id === id ? { ...item, progress } : item))
+          )
+        }
+        onDeleteTask={(id) => {
+          const removed = tasks.find((t) => t.id === id);
+          setTasks((prev) => prev.filter((item) => item.id !== id));
+          if (removed) {
+            pushUndo(`Delete task "${removed.title}"`, () =>
+              setTasks((prev) => [removed, ...prev])
+            );
+          }
+        }}
+        devices={devices}
+        onToggleDevice={(id) =>
+          setDevices((prev) =>
+            prev.map((d) => (d.id === id ? { ...d, online: !d.online } : d))
+          )
+        }
+        onAddDevice={(name, category) => {
+          setDevices((prev) => [
+            ...prev,
+            { id: `dev_${Date.now()}`, name, category, online: true, color: "#00f0ff" },
+          ]);
+          showNotice(`${name} connected.`);
+        }}
+        onDeleteDevice={(id) => {
+          const removed = devices.find((d) => d.id === id);
+          setDevices((prev) => prev.filter((d) => d.id !== id));
+          if (removed) {
+            pushUndo(`Disconnect "${removed.name}"`, () =>
+              setDevices((prev) => [...prev, removed])
+            );
+          }
+        }}
+        weather={weather}
+        onSetWeatherCity={(city) => {
+          setSettings((prev) => ({ ...prev, weatherCity: city }));
+          showNotice(`Updating weather for ${city}...`);
+        }}
+        audioFile={audioFile}
+        audioUrl={audioUrl}
+        modelSize={modelSize}
+        language={language}
+        includeTimestamps={includeTimestamps}
+        status={status}
+        decodeProgress={decodeProgress}
+        transcript={transcript}
+        copied={copied}
+        exportingDocx={exportingDocx}
+        errorMsg={errorMsg}
+        recording={recording}
+        onTriggerUpload={() => fileInputRef.current?.click()}
+        onClearAudio={() => {
+          if (fileInputRef.current) fileInputRef.current.value = "";
+          applyAudioFile(null);
+        }}
+        onToggleRecording={toggleRecording}
+        onChangeModel={setModelSize}
+        onChangeLanguage={(code) => {
+          setLanguage(code);
+          if (!transcript) setDetectedLanguage(LANGUAGE_LABELS[code]);
+        }}
+        onChangeTimestamps={setIncludeTimestamps}
+        onTranscribe={handleTranscribe}
+        onChangeTranscript={setTranscript}
+        onCopyTranscript={() => handleCopyText()}
+        onExportTxt={handleExportTxt}
+        onExportDocx={() => handleExportDocx()}
+        ttsText={ttsText}
+        ttsVoice={ttsVoice}
+        ttsLanguage={ttsLanguage}
+        ttsStyle={ttsStyle}
+        ttsGenerating={ttsGenerating}
+        ttsAudioUrl={ttsAudioUrl}
+        ttsError={ttsError}
+        onChangeTtsText={setTtsText}
+        onChangeTtsVoice={setTtsVoice}
+        onChangeTtsLanguage={setTtsLanguage}
+        onChangeTtsStyle={setTtsStyle}
+        onUseTranscriptForTts={() => {
+          if (!transcript.trim()) return;
+          setTtsText(transcript.trim().slice(0, 5000));
+          showNotice("Transcript loaded into Text-to-Audio.");
+        }}
+        onGenerateTts={handleGenerateTts}
+        onDownloadTtsWav={handleDownloadTtsWav}
+        onClearTts={handleClearTts}
+        look={look}
+        onChangeLook={(next) => {
+          setLook(next);
+          showNotice(`Look updated: ${next.theme} · ${next.bgPattern}.`);
+        }}
+        onResetLook={() => {
+          setLook(DEFAULT_LOOK);
+          showNotice("Appearance reset to default.");
+        }}
+        profile={profile}
+        memories={memories}
+        onChangeProfile={setProfile}
+        onAddMemory={(category: MemoryCategory, key: string, value: string) => {
+          const entry: MemoryEntry = {
+            id: `mem_${Date.now()}`,
+            category,
+            key,
+            value,
+            updatedAt: new Date().toISOString(),
+          };
+          setMemories((prev) => [entry, ...prev]);
+          showNotice(`Saved memory: ${key}`);
+        }}
+        onDeleteMemory={(id) => {
+          const removed = memories.find((m) => m.id === id);
+          setMemories((prev) => prev.filter((m) => m.id !== id));
+          if (removed) {
+            pushUndo(`Delete memory "${removed.key}"`, () =>
+              setMemories((prev) => [removed, ...prev])
+            );
+          }
+        }}
+        onClearAllMemories={() => {
+          if (memories.length === 0) return;
+          const snapshot = [...memories];
+          setConfirmRequest({
+            title: "Wipe all memories",
+            detail: `Delete all ${snapshot.length} locally saved memory entries?`,
+            confirmLabel: "Wipe All",
+            danger: true,
+            onConfirm: () => {
+              setMemories([]);
+              pushUndo("Wipe all memories", () => setMemories(snapshot));
+              showNotice("All saved memories cleared.");
+            },
+          });
+        }}
+        health={health}
+        apiMode={apiMode}
+        settings={settings}
+        onToggleSetting={(key) => {
+          setSettings((prev) => {
+            const next = !prev[key];
+            if (key === "freeHand") {
+              showNotice(next ? "Free Hand mode enabled." : "Free Hand mode disabled.");
+            }
+            return { ...prev, [key]: next };
+          });
+        }}
+        onOpenModal={setActiveModal}
+        onOpenTab={setActiveTab}
+        onDownloadPythonZip={handleDownloadPythonZip}
+        downloadingZip={downloadingZip}
+        onSystemScan={handleSystemScan}
+        scanning={scanning}
+        onEmergencyStop={handleEmergencyStop}
+        onTakeControl={handleTakeControl}
+        onToggleVoiceCommand={toggleVoiceCommand}
+        voiceActive={voiceActive}
+        historyCount={history.length}
+      />
     </div>
   );
 }

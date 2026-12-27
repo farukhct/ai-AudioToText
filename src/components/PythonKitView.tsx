@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, Download, FileCode2, FileText, FolderOpen } from "lucide-react";
-import { readJsonResponse } from "../lib/http";
+import { apiFetch, readJsonResponse } from "../lib/http";
 import { getBundledPythonKitFiles } from "../lib/pythonKitBundle";
 import type { PythonKitFile } from "../types";
 
@@ -18,7 +18,7 @@ export function PythonKitView({ onDownloadZip, downloadingZip }: PythonKitViewPr
 
   useEffect(() => {
     let active = true;
-    fetch("/api/python-kit/files")
+    apiFetch("/api/python-kit/files")
       .then(async (res) => {
         const data = await readJsonResponse<{ files?: PythonKitFile[]; error?: string }>(
           res,

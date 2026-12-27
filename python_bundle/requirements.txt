@@ -1,5 +1,10 @@
+# ── AUDIO // CORE — Offline Whisper Python Bundle ─────────────────────────────
+# Lower bounds are the versions tested; upper bounds guard against major breaking
+# releases. Run `python setup.py` (recommended) or `pip install -r requirements.txt`.
+
 Flask>=3.0.0,<4.0.0
 Werkzeug>=3.0.0,<4.0.0
 openai-whisper>=20240930
 python-docx>=1.1.0,<2.0.0
 torch>=2.1.0
+

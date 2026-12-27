@@ -32,9 +32,23 @@ A full-stack speech workstation featuring a dark **J.A.R.V.I.S. Command Center**
   - Integrated directly below the audio-to-text panels inside the **Command Center**.
   - Convert custom text—or import the current transcript in one click (**Use Transcript**)—into spoken WAV audio.
   - Selectable voice, language locale, and delivery style preset with waveform visualization, inline playback, and **`.WAV`** download.
+- **Appearance & Look (Mark LVIII Upgrade)**
+  - Live theme palette switcher (**Arc Cyan**, **Reactor Amber**, **Emerald Pulse**, **Quantum Violet**, **Mark Crimson**), background patterns (`Grid`, `Dots`, `Stars`, `Plain`), motion level (`Full`, `Calm`, `Still`), and optional CRT scanlines overlay—persisted in `localStorage`.
+- **Memory & Identity Manager**
+  - Customize the HUD assistant name and operator name, and store searchable local notes, preferences, facts, and contacts.
+- **Undo Stack & Confirmation Gate**
+  - Recoverable actions (deleting tasks, events, devices, memories, alerts, or transcripts) push to an in-HUD **UNDO** button (`Ctrl+Z` / `Cmd+Z`).
+  - Irreversible clears (clearing all transcript history, resolved alerts, or wiping memories) require explicit confirmation via an elevated confirmation gate dialog.
+- **Mark-LVIII-main Native Python Plugins (`Mark-LVIII-main/plugins/`)**
+  - All core **AUDIO // CORE** features are converted into native auto-discovered **Mark LVIII** Python plugins:
+    - `_audio_core_utils.py` (shared helpers for `faster-whisper`/`openai-whisper`, `.docx` report generation, Gemini TTS + `edge-tts` fallback, safe paths, and local history JSON)
+    - `audio_to_text.py` (background audio transcription with live log progress, `.txt` & `.docx` reports, and archive saving)
+    - `text_to_audio.py` (text or latest transcript to downloadable `.wav`/`.mp3` audio)
+    - `audio_core_history.py` (list, view, re-export `.docx`, undoable delete, and confirmation-gated clear)
+    - `audio_core_studio.py` (diagnostics for Whisper/FFmpeg/CUDA/`python-docx`/`edge-tts` + launcher for `python_bundle/app.py`)
 - **Python Kit Inspector & ZIP Export**
-  - Browse, inspect, copy, or download individual files from the offline Python bundle (`app.py`, `templates/index.html`, `requirements.txt`, `README.md`).
-  - One-click **GET PYTHON .ZIP** packages the complete runnable `audio-core/` project (with automatic client-side fallback if accessed from a static preview).
+  - Browse, inspect, copy, or download individual files from both the offline Python bundle (`app.py`, `setup.py`, `templates/index.html`, `requirements.txt`, `README.md`, `.gitignore`) and the converted **Mark-LVIII-main** Python plugins.
+  - One-click **PYTHON .ZIP** packages the complete runnable `audio-core/` project and `mark-lviii-plugins/` folder (with automatic client-side fallback if accessed from a static preview).
 - **Install Guide Tab**
   - Built-in 3-step local installation guide with OS-specific copyable commands for **Windows**, **macOS**, and **Linux**.
 - **History Tab (Local Archive)**
@@ -108,8 +122,10 @@ A full-stack speech workstation featuring a dark **J.A.R.V.I.S. Command Center**
 ├── tsconfig.json             # TypeScript configuration
 ├── vite.config.ts            # Vite bundler configuration
 ├── python_bundle/            # Downloadable offline Python Whisper app
+│   ├── .gitignore            # Secret, cache, venv, and temp ignore rules
 │   ├── app.py                # Flask + OpenAI Whisper + python-docx backend
-│   ├── requirements.txt      # Python package requirements
+│   ├── setup.py              # OS-aware Python version, pip, asset & FFmpeg setup
+│   ├── requirements.txt      # Version-bounded Python package requirements
 │   ├── README.md             # Quick-start guide bundled inside the .zip
 │   └── templates/
 │       └── index.html        # Standalone single-file J.A.R.V.I.S. HUD frontend
@@ -191,18 +207,18 @@ You can download the ready-to-run package directly from the app via **GET PYTHON
    ```bash
    ffmpeg -version
    ```
-2. **Create a virtual environment & install Python dependencies:**
+2. **Create a virtual environment & run one-time setup:**
    Inside the extracted `audio-core/` folder:
    ```bash
    # Windows:
    python -m venv .venv
    .venv\Scripts\activate
-   pip install -r requirements.txt
+   python setup.py
 
    # macOS / Linux:
    python3 -m venv .venv
    source .venv/bin/activate
-   pip install -r requirements.txt
+   python setup.py
    ```
 3. **Run the application:**
    ```bash

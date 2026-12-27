@@ -6,17 +6,22 @@
     --font-display: 'Orbitron', 'Rajdhani', system-ui, sans-serif;
     --font-ui: 'Rajdhani', 'Segoe UI', system-ui, sans-serif;
     --font-mono: 'Share Tech Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --hud-bg: #040914;
-    --hud-cyan: #00f0ff;
-    --hud-cyan-mid: #00b8d9;
-    --hud-panel: rgba(5, 17, 36, 0.78);
-    --hud-inset: rgba(2, 8, 20, 0.88);
+    --hud-bg: #00060a;
+    --hud-cyan: #00d4ff;
+    --hud-cyan-mid: #0099cc;
+    --hud-amber: #ffb547;
+    --hud-green: #00ff88;
+    --hud-red: #ff3355;
+    --hud-panel: rgba(1, 13, 20, 0.86);
+    --hud-inset: rgba(0, 7, 13, 0.92);
+    --hud-border: #0d3347;
+    --hud-border-hi: #1a5c7a;
   }
 
   html,
   body {
     background-color: var(--hud-bg);
-    color: #dff6ff;
+    color: #d8f8ff;
     font-family: var(--font-ui);
     min-height: 100vh;
     overflow-x: hidden;
@@ -24,12 +29,12 @@
 
   body {
     background-image:
-      radial-gradient(ellipse 68% 50% at 50% 28%, rgba(0, 212, 255, 0.16) 0%, rgba(0, 102, 170, 0.08) 38%, transparent 72%),
-      radial-gradient(ellipse 40% 35% at 15% 85%, rgba(0, 140, 255, 0.09) 0%, transparent 65%),
-      radial-gradient(ellipse 40% 35% at 88% 82%, rgba(245, 158, 11, 0.06) 0%, transparent 65%),
-      linear-gradient(rgba(0, 240, 255, 0.035) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(0, 240, 255, 0.035) 1px, transparent 1px);
-    background-size: 100% 100%, 100% 100%, 100% 100%, 44px 44px, 44px 44px;
+      radial-gradient(ellipse 62% 52% at 50% 42%, color-mix(in srgb, var(--hud-cyan) 12%, transparent) 0%, color-mix(in srgb, var(--hud-cyan-mid) 5%, transparent) 42%, transparent 74%),
+      radial-gradient(ellipse 36% 32% at 14% 86%, color-mix(in srgb, var(--hud-cyan-mid) 8%, transparent) 0%, transparent 64%),
+      radial-gradient(ellipse 36% 32% at 88% 82%, rgba(255, 181, 71, 0.045) 0%, transparent 64%),
+      linear-gradient(color-mix(in srgb, var(--hud-cyan) 4.5%, transparent) 1px, transparent 1px),
+      linear-gradient(90deg, color-mix(in srgb, var(--hud-cyan) 4.5%, transparent) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 100% 100%, 40px 40px, 40px 40px;
     background-attachment: fixed;
   }
 }
@@ -43,18 +48,98 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Chamfered J.A.R.V.I.S. Panel */
+/* Mark LVIII Chamfered Glass Panel */
 .hud-panel {
   position: relative;
-  background: linear-gradient(160deg, rgba(7, 23, 49, 0.82) 0%, rgba(4, 13, 29, 0.88) 100%);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(0, 240, 255, 0.34);
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--hud-cyan) 4.5%, #010d14) 0%,
+    rgba(0, 8, 14, 0.92) 100%
+  );
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid color-mix(in srgb, var(--hud-cyan) 30%, #0d3347);
   box-shadow:
-    inset 0 0 26px rgba(0, 240, 255, 0.06),
-    inset 0 1px 0 rgba(0, 240, 255, 0.25),
-    0 8px 30px rgba(0, 0, 0, 0.45),
-    0 0 18px rgba(0, 180, 216, 0.1);
+    inset 0 0 24px color-mix(in srgb, var(--hud-cyan) 5%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--hud-cyan) 36%, transparent),
+    0 8px 28px rgba(0, 0, 0, 0.52);
+}
+
+/* Classic boxed panel mode (Look -> Panels: Classic) */
+.hud-panel-classic {
+  position: relative;
+  background: rgba(1, 13, 20, 0.9);
+  border: 1px solid color-mix(in srgb, var(--hud-cyan) 28%, #0d3347);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
+
+/* Mark LVIII Numbered HUD Module (tab + top lit rule + corner ticks) */
+.hud-module-shell {
+  position: relative;
+}
+
+.hud-module-shell::before,
+.hud-module-shell::after {
+  content: '';
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.hud-module-shell::before {
+  top: -1px;
+  left: -1px;
+  border-top: 2px solid var(--hud-cyan);
+  border-left: 2px solid var(--hud-cyan);
+}
+
+.hud-module-shell::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 2px solid color-mix(in srgb, var(--hud-cyan) 70%, transparent);
+  border-right: 2px solid color-mix(in srgb, var(--hud-cyan) 70%, transparent);
+}
+
+/* Outer subtle tick ruler on left/right side HUD modules */
+.hud-ruler-left {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--hud-cyan) 38%, transparent) 0px,
+    color-mix(in srgb, var(--hud-cyan) 38%, transparent) 1px,
+    transparent 1px,
+    transparent 8px
+  );
+  background-repeat: no-repeat;
+  background-size: 3px 100%;
+  background-position: left center;
+}
+
+.hud-ruler-right {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--hud-cyan) 38%, transparent) 0px,
+    color-mix(in srgb, var(--hud-cyan) 38%, transparent) 1px,
+    transparent 1px,
+    transparent 8px
+  );
+  background-repeat: no-repeat;
+  background-size: 3px 100%;
+  background-position: right center;
+}
+
+/* Subtle flash pulse on value change */
+@keyframes hudGlowFlash {
+  0% {
+    box-shadow: inset 0 0 26px color-mix(in srgb, var(--hud-cyan) 22%, transparent),
+      0 0 18px color-mix(in srgb, var(--hud-cyan) 35%, transparent);
+  }
+  100% {
+    box-shadow: inset 0 0 24px color-mix(in srgb, var(--hud-cyan) 5%, transparent),
+      0 8px 28px rgba(0, 0, 0, 0.52);
+  }
 }
 
 .hud-panel-chamfer {
@@ -70,48 +155,121 @@
   );
 }
 
-.hud-corner-accents::before,
-.hud-corner-accents::after {
+.hud-panel-chamfer-sm {
+  clip-path: polygon(
+    9px 0,
+    calc(100% - 9px) 0,
+    100% 9px,
+    100% calc(100% - 9px),
+    calc(100% - 9px) 100%,
+    9px 100%,
+    0 calc(100% - 9px),
+    0 9px
+  );
+}
+
+/* Mark LVIII corner-bracketed popup frame */
+.hud-modal-brackets {
+  position: relative;
+}
+
+.hud-modal-brackets::before,
+.hud-modal-brackets::after {
   content: '';
   position: absolute;
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   pointer-events: none;
+  z-index: 3;
 }
 
-.hud-corner-accents::before {
-  top: -1px;
-  left: -1px;
-  border-top: 2px solid #00f0ff;
-  border-left: 2px solid #00f0ff;
+.hud-modal-brackets::before {
+  top: 0;
+  left: 0;
+  border-top: 2px solid var(--hud-cyan);
+  border-left: 2px solid var(--hud-cyan);
 }
 
-.hud-corner-accents::after {
-  bottom: -1px;
-  right: -1px;
-  border-bottom: 2px solid #00f0ff;
-  border-right: 2px solid #00f0ff;
+.hud-modal-brackets::after {
+  bottom: 0;
+  right: 0;
+  border-bottom: 2px solid var(--hud-cyan);
+  border-right: 2px solid var(--hud-cyan);
 }
 
 /* Angled HUD Navigation Tab */
 .hud-tab {
-  clip-path: polygon(12px 0, calc(100% - 12px) 0, 100% 100%, 0 100%);
+  clip-path: polygon(10px 0, calc(100% - 10px) 0, 100% 100%, 0 100%);
 }
 
 /* Angled CTA */
 .hud-btn-cut {
-  clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
+  clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
+}
+
+/* Mark LVIII Circular Dock Button */
+.hud-dock-circle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--hud-cyan) 38%, #0d3347);
+  background: radial-gradient(
+    circle at 50% 35%,
+    color-mix(in srgb, var(--hud-cyan) 14%, #02121d) 0%,
+    rgba(0, 7, 13, 0.94) 80%
+  );
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.hud-dock-circle:hover {
+  border-color: var(--hud-cyan);
+  box-shadow: 0 0 16px color-mix(in srgb, var(--hud-cyan) 34%, transparent),
+    inset 0 0 10px color-mix(in srgb, var(--hud-cyan) 18%, transparent);
+  transform: translateY(-2px);
+}
+
+.hud-dock-circle-active {
+  border-color: var(--hud-cyan);
+  background: radial-gradient(
+    circle at 50% 35%,
+    color-mix(in srgb, var(--hud-cyan) 32%, #032033) 0%,
+    rgba(1, 13, 20, 0.96) 80%
+  );
+  box-shadow: 0 0 18px color-mix(in srgb, var(--hud-cyan) 42%, transparent),
+    inset 0 0 12px color-mix(in srgb, var(--hud-cyan) 26%, transparent);
 }
 
 .hud-glow-cyan {
-  box-shadow: 0 0 22px rgba(0, 240, 255, 0.4), inset 0 0 12px rgba(0, 240, 255, 0.18);
+  box-shadow: 0 0 22px color-mix(in srgb, var(--hud-cyan) 40%, transparent),
+    inset 0 0 12px color-mix(in srgb, var(--hud-cyan) 18%, transparent);
 }
 
 .hud-text-glow {
-  text-shadow: 0 0 14px rgba(0, 240, 255, 0.55);
+  text-shadow: 0 0 14px color-mix(in srgb, var(--hud-cyan) 55%, transparent);
 }
 
-/* Arc Reactor Animations */
+.hud-core-bg {
+  background-image:
+    radial-gradient(circle at 50% 48%, color-mix(in srgb, var(--hud-cyan) 18%, transparent) 0%, color-mix(in srgb, var(--hud-cyan-mid) 7%, transparent) 38%, transparent 66%),
+    linear-gradient(color-mix(in srgb, var(--hud-cyan) 4.5%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, var(--hud-cyan) 4.5%, transparent) 1px, transparent 1px);
+  background-size: 100% 100%, 28px 28px, 28px 28px;
+}
+
+.hud-footer-wave {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--hud-cyan) 6%, transparent) 18%,
+    color-mix(in srgb, var(--hud-cyan) 16%, transparent) 50%,
+    color-mix(in srgb, var(--hud-cyan) 6%, transparent) 82%,
+    transparent 100%
+  );
+}
+
+/* Arc Reactor & Mark LVIII Guide Animations */
 @keyframes hudSpinSlow {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
@@ -122,20 +280,142 @@
   to { transform: rotate(0deg); }
 }
 
+@keyframes hudDashPulse {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -48; }
+}
+
+@keyframes hudRadarSweep {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
 .animate-hud-spin {
-  animation: hudSpinSlow 18s linear infinite;
+  animation: hudSpinSlow 20s linear infinite;
 }
 
 .animate-hud-spin-fast {
-  animation: hudSpinSlow 2.1s linear infinite;
+  animation: hudSpinSlow 2.2s linear infinite;
 }
 
 .animate-hud-spin-rev {
-  animation: hudSpinReverse 12s linear infinite;
+  animation: hudSpinReverse 14s linear infinite;
 }
 
 .animate-hud-spin-rev-fast {
   animation: hudSpinReverse 1.5s linear infinite;
+}
+
+.animate-hud-radar {
+  animation: hudRadarSweep 6.5s linear infinite;
+}
+
+.animate-hud-connector {
+  stroke-dasharray: 6 10;
+  animation: hudDashPulse 3.6s linear infinite;
+}
+
+/* Live Look Customizations (Mark LVIII adapted) */
+html.hud-bg-plain body {
+  background-image:
+    radial-gradient(ellipse 68% 50% at 50% 34%, color-mix(in srgb, var(--hud-cyan) 12%, transparent) 0%, transparent 72%);
+  background-size: 100% 100%;
+}
+
+html.hud-bg-hex body {
+  background-image:
+    radial-gradient(ellipse 68% 50% at 50% 34%, color-mix(in srgb, var(--hud-cyan) 14%, transparent) 0%, transparent 72%),
+    radial-gradient(color-mix(in srgb, var(--hud-cyan) 18%, transparent) 1px, transparent 1px),
+    radial-gradient(color-mix(in srgb, var(--hud-cyan) 11%, transparent) 1px, transparent 1px);
+  background-size: 100% 100%, 34px 34px, 34px 34px;
+  background-position: 0 0, 0 0, 17px 17px;
+}
+
+html.hud-bg-stars body {
+  background-image:
+    radial-gradient(ellipse 64% 48% at 50% 36%, color-mix(in srgb, var(--hud-cyan) 13%, transparent) 0%, transparent 72%),
+    radial-gradient(1px 1px at 14% 22%, rgba(255, 255, 255, 0.48) 50%, transparent 100%),
+    radial-gradient(1px 1px at 42% 68%, rgba(255, 255, 255, 0.35) 50%, transparent 100%),
+    radial-gradient(1.5px 1.5px at 78% 19%, color-mix(in srgb, var(--hud-cyan) 75%, white) 50%, transparent 100%),
+    radial-gradient(1px 1px at 88% 72%, rgba(255, 255, 255, 0.4) 50%, transparent 100%),
+    radial-gradient(1px 1px at 26% 84%, color-mix(in srgb, var(--hud-cyan) 60%, white) 50%, transparent 100%);
+  background-size: 100% 100%, 220px 220px, 280px 280px, 260px 260px, 310px 310px, 190px 190px;
+}
+
+/* Live Theme Palette Overrides (semantic — keeps alert red/amber/emerald intact) */
+html[data-hud-theme="amber"] {
+  --hud-bg: #0c0803;
+  --hud-cyan: #fbbf24;
+  --hud-cyan-mid: #d97706;
+}
+html[data-hud-theme="emerald"] {
+  --hud-bg: #030c09;
+  --hud-cyan: #34d399;
+  --hud-cyan-mid: #059669;
+}
+html[data-hud-theme="violet"] {
+  --hud-bg: #080512;
+  --hud-cyan: #a78bfa;
+  --hud-cyan-mid: #7c3aed;
+}
+html[data-hud-theme="crimson"] {
+  --hud-bg: #100407;
+  --hud-cyan: #fb7185;
+  --hud-cyan-mid: #e11d48;
+}
+
+html[data-hud-theme]:not([data-hud-theme="cyan"]) .hud-panel {
+  border-color: color-mix(in srgb, var(--hud-cyan) 38%, transparent);
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--hud-cyan) 8%, #040b14) 0%,
+    color-mix(in srgb, var(--hud-bg) 93%, black) 100%
+  );
+  box-shadow:
+    inset 0 0 24px color-mix(in srgb, var(--hud-cyan) 7%, transparent),
+    inset 0 1px 0 color-mix(in srgb, var(--hud-cyan) 32%, transparent),
+    0 8px 28px rgba(0, 0, 0, 0.5);
+}
+
+html[data-hud-theme]:not([data-hud-theme="cyan"]) ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--hud-cyan) 42%, transparent);
+}
+
+/* Subtle CRT scanlines overlay */
+.hud-scanlines-overlay {
+  pointer-events: none;
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.024) 0px,
+    rgba(255, 255, 255, 0.024) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+/* Motion Level Controls */
+.hud-motion-calm .animate-hud-spin {
+  animation-duration: 42s;
+}
+.hud-motion-calm .animate-hud-spin-rev {
+  animation-duration: 32s;
+}
+.hud-motion-calm .animate-hud-radar {
+  animation-duration: 14s;
+}
+.hud-motion-calm .animate-hud-connector {
+  animation-duration: 8s;
+}
+.hud-motion-still .animate-hud-spin,
+.hud-motion-still .animate-hud-spin-fast,
+.hud-motion-still .animate-hud-spin-rev,
+.hud-motion-still .animate-hud-spin-rev-fast,
+.hud-motion-still .animate-hud-radar,
+.hud-motion-still .animate-hud-connector {
+  animation: none !important;
 }
 
 /* Respect reduced motion */
@@ -143,7 +423,9 @@
   .animate-hud-spin,
   .animate-hud-spin-fast,
   .animate-hud-spin-rev,
-  .animate-hud-spin-rev-fast {
+  .animate-hud-spin-rev-fast,
+  .animate-hud-radar,
+  .animate-hud-connector {
     animation: none;
   }
 }
@@ -155,13 +437,14 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(2, 8, 20, 0.7);
+  background: rgba(0, 6, 10, 0.78);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(0, 240, 255, 0.35);
+  background: rgba(0, 212, 255, 0.34);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 240, 255, 0.65);
+  background: rgba(0, 212, 255, 0.62);
 }
+

@@ -15,6 +15,49 @@ This file records the complete development history, architectural decisions, bug
 
 ## Development & Update Log
 
+### 2026-12-27 — Rebuilt Command Center HUD in the `Mark-LVIII-main` Architecture
+- **Type:** UI / Architecture Redesign
+- **Details:**
+  - Redesigned the live **AUDIO // CORE** Command Center to mirror **Mark LVIII**'s visual language and interactive architecture from `Mark-LVIII-main/gui/`:
+    - Deep void `#00060a` palette, `#010d14` panel glass, `#0d3347`/`#1a5c7a` borders, semantic green listening / amber speaking / red halted core states, and optional CRT scanlines.
+    - New **Arc Core** centerpiece with compass bearing ticks, rotating segmented rings, radar sweep, embedded `SYS` / `MEM` / `DSK` telemetry arcs, live decoding `%`, and subtle cursor parallax — alongside selectable **Reactor** globe and **Compact** centerpiece modes in **Look**.
+    - Subtle background guide circles and animated dashed signal connector lines converging on the Arc Core (toggleable via **Guides** in **Look**).
+    - Numbered **`01`–`12` HUD Modules** (`HudModule`) with outer tick rulers and lit top rules, plus a **Classic** boxed panel toggle in **Look**.
+    - **`SYSTEMS` ring gauges** (`CPU`, `MEM`, `DISK`, `HLTH`) with automatic amber warning at `>= 85%` load.
+    - New circular bottom **MarkDock** (`SETUP`, `CTRL`, `LOOK`, `PLUGINS`, `MEMORY`, `SCREEN`, plus central `TALK TO CORE`, live `Version`, `Weather`, `Network`, `Auto`, `Speak`, `Free Hand`, `Apps`).
+    - Added corner-bracketed Mark LVIII dock pop-up modals for **Plugins** (showing the 4 real active plugins inside `Mark-LVIII-main/plugins/`), **Setup**, **Controls**, and **Screen**.
+- **Files Added/Modified:** `src/components/MarkDock.tsx`, `src/components/ArcReactorCore.tsx`, `src/components/CommandModals.tsx`, `src/types.ts`, `src/lib/commandData.ts`, `src/index.css`, `src/App.tsx`, `NOTE.md`
+
+---
+
+### 2026-12-26 — Converted AUDIO // CORE into Native `Mark-LVIII-main` Python Plugins
+- **Type:** Feature | Python Port | Integration
+- **Details:**
+  - Now that the complete `Mark-LVIII-main/` repository is present in the workspace, converted all core **AUDIO // CORE** capabilities into native auto-discovered **Mark LVIII** Python plugins adhering strictly to `Mark-LVIII-main/AGENTS.md` and `core/plugin_loader.py` (background worker threads, zero Qt widget calls, `player.write_log` / `player.show_content`, `memory.config_manager` key lookup, `core.paths`, `core.user_dirs`, `core.undo`, and `core.confirm`).
+  - Created 5 Python modules inside `Mark-LVIII-main/plugins/`: `_audio_core_utils.py`, `audio_to_text.py`, `text_to_audio.py`, `audio_core_history.py`, and `audio_core_studio.py`.
+  - Exposed all 5 converted plugins inside the Web Studio's **PYTHON KIT** inspector and **PYTHON .ZIP** downloader (both Express `server.ts` with path-confinement allowlist and client-side `src/lib/pythonKitBundle.ts` fallback).
+  - Kept the live web studio preview server (`server.ts` + React HUD on port `3000`) intact because the AI Studio browser iframe hosts a Node/web runtime rather than a native desktop PyQt6 window.
+- **Files Added/Modified:** `Mark-LVIII-main/plugins/_audio_core_utils.py`, `Mark-LVIII-main/plugins/audio_to_text.py`, `Mark-LVIII-main/plugins/text_to_audio.py`, `Mark-LVIII-main/plugins/audio_core_history.py`, `Mark-LVIII-main/plugins/audio_core_studio.py`, `server.ts`, `src/lib/pythonKitBundle.ts`, `README.md`, `NOTE.md`
+
+---
+
+### 2026-12-26 — Mark LVIII-Inspired Upgrades Applied
+- **Type:** Feature | Security | Hardening
+- **Details:**
+  - Adapted transferable improvements from the uploaded Mark LVIII files (`setup.py`, `.gitignore`, `AGENTS.md`, `requirements.txt`, `main.py`, `ui.py`, `readme.md`) into the web Command Center and offline Python bundle.
+  - Hardened root `/.gitignore` and added `/python_bundle/.gitignore` covering secrets, OAuth tokens, local memory DBs, Python caches, virtualenvs, and runtime output (every comment strictly on its own line).
+  - Added `/python_bundle/setup.py` with UTF-8 stdio reconfiguration (`errors="replace"`), Python version validation, asset presence checks, pip install execution, and OS-specific FFmpeg guidance.
+  - Added UTF-8 stdio reconfiguration and Python version reporting in `/python_bundle/app.py`.
+  - Registered `setup.py` and `.gitignore` inside `server.ts` (`BUNDLE_FILES`) and `src/lib/pythonKitBundle.ts`, and added `version` to `/api/health`.
+  - Added live **Appearance & Look** modal (`Arc Cyan`, `Reactor Amber`, `Emerald Pulse`, `Quantum Violet`, `Mark Crimson`; `Grid`/`Dots`/`Stars`/`Plain` backgrounds; `Full`/`Calm`/`Still` motion; optional scanlines) using semantic CSS variable overrides so alert colors stay accurate.
+  - Added **Memory & Identity** modal (customizable assistant/operator name + searchable local notes/preferences/facts/contacts stored in `localStorage`).
+  - Added **Undo Stack** (`UNDO` header button + `Ctrl+Z` / `Cmd+Z`) for reversible deletions and alert dismissals, plus an elevated **Confirmation Gate** (`z-[60]` alert dialog) for destructive clear/wipe operations.
+  - Added voice commands for `"theme"`/`"look"`, `"memory"`/`"remember"`, and `"undo"`.
+- **Scope Note:** The uploaded desktop PyQt6 sub-packages (`gui/`, `core/`, `actions/`, `plugins/`, `providers/`, `memory/`, `dashboard/`, `models/`, `locales/`, `agents/`) were not attached, so the React/Vite/Express web app was upgraded with the transferable features rather than replaced by `main.py`/`ui.py`.
+- **Files Added/Modified:** `.gitignore`, `python_bundle/.gitignore`, `python_bundle/setup.py`, `python_bundle/app.py`, `python_bundle/requirements.txt`, `python_bundle/README.md`, `server.ts`, `src/lib/pythonKitBundle.ts`, `src/types.ts`, `src/lib/commandData.ts`, `src/index.css`, `src/components/CommandModals.tsx`, `src/App.tsx`, `README.md`, `NOTE.md`
+
+---
+
 ### 2026-12-26 — Documentation Added (`README.md` & `NOTE.md`)
 - **Type:** Documentation
 - **Details:**

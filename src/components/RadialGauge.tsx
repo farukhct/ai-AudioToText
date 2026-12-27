@@ -2,9 +2,15 @@ interface RadialGaugeProps {
   percent: number;
   label: string;
   sublabel?: string;
+  size?: number;
 }
 
-export function RadialGauge({ percent, label, sublabel = "PIPELINE" }: RadialGaugeProps) {
+export function RadialGauge({
+  percent,
+  label,
+  sublabel = "PIPELINE",
+  size = 112,
+}: RadialGaugeProps) {
   const clamped = Math.max(0, Math.min(100, percent));
   const radius = 44;
   const circumference = 2 * Math.PI * radius;
@@ -14,7 +20,9 @@ export function RadialGauge({ percent, label, sublabel = "PIPELINE" }: RadialGau
     <div className="relative flex flex-col items-center justify-center shrink-0">
       <svg
         viewBox="0 0 112 112"
-        className="w-[112px] h-[112px] drop-shadow-[0_0_12px_rgba(0,240,255,0.35)]"
+        width={size}
+        height={size}
+        className="drop-shadow-[0_0_12px_rgba(0,240,255,0.35)]"
         aria-label={`${label}: ${Math.round(clamped)}%`}
       >
         {/* Outer tick ring */}

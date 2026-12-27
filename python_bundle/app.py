@@ -14,6 +14,7 @@ import datetime
 import os
 import re
 import shutil
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -576,8 +577,14 @@ def export_docx():
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    py_ver = f"{sys.version_info[0]}.{sys.version_info[1]}"
     print("=" * 60)
     print("  AUDIO // CORE  —  Local Offline Whisper Transcription")
+    print(f"  Python Version : {py_ver}")
     print(f"  Compute Device : {DEVICE.upper()}" + (f" ({GPU_NAME})" if GPU_NAME else ""))
     print(f"  FFmpeg Status  : {'OK' if shutil.which('ffmpeg') else 'NOT FOUND'}")
     print("  Open in Browser: http://127.0.0.1:5000")

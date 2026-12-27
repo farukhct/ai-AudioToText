@@ -1,8 +1,49 @@
+# ── Node / Web build artifacts ────────────────────────────────────────────────
 node_modules/
 build/
 dist/
 coverage/
-.DS_Store
-*.log
-.env*
+
+# ── Secrets and credentials (never commit these) ──────────────────────────────
+.env
+.env.*
 !.env.example
+config/api_keys.json
+config/certs/
+config/whatsapp_web/
+**/token*.json
+**/client_secret*.json
+*credentials*.json
+
+# ── Personal / local runtime data ─────────────────────────────────────────────
+memory/long_term.json
+memory/*.db
+logs/
+downloads/
+screenshots/
+python_bundle/temp/*
+!python_bundle/temp/.gitkeep
+*.log
+
+# ── Python build & cache artifacts ────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── Editors and operating systems ─────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+

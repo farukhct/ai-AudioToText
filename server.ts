@@ -26,6 +26,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = "0.0.0.0";
 const ROOT_DIR = process.cwd();
 const PYTHON_BUNDLE_DIR = path.resolve(ROOT_DIR, "python_bundle");
+const MARK_LVIII_PLUGINS_DIR = path.resolve(ROOT_DIR, "Mark-LVIII-main", "plugins");
 
 // Audio transcription requires v1beta (@google/genai 3.x defaults to v1).
 const audioAi = new GoogleGenAI({
@@ -69,17 +70,35 @@ const ALLOWED_MODELS = new Set(["tiny", "base", "small"]);
 
 const BUNDLE_FILES = [
   { relativePath: "app.py", label: "app.py", language: "python" },
+  { relativePath: "setup.py", label: "setup.py", language: "python" },
   { relativePath: "templates/index.html", label: "templates/index.html", language: "html" },
   { relativePath: "requirements.txt", label: "requirements.txt", language: "text" },
   { relativePath: "README.md", label: "README.md", language: "markdown" },
+  { relativePath: ".gitignore", label: ".gitignore", language: "text" },
 ] as const;
 
-function resolveBundleFile(relativePath: string): string {
-  const resolved = path.resolve(PYTHON_BUNDLE_DIR, relativePath);
-  if (!resolved.startsWith(PYTHON_BUNDLE_DIR + path.sep)) {
+const MARK_PLUGIN_FILES = [
+  { relativePath: "_audio_core_utils.py", label: "Mark-LVIII/plugins/_audio_core_utils.py", language: "python" },
+  { relativePath: "audio_to_text.py", label: "Mark-LVIII/plugins/audio_to_text.py", language: "python" },
+  { relativePath: "text_to_audio.py", label: "Mark-LVIII/plugins/text_to_audio.py", language: "python" },
+  { relativePath: "audio_core_history.py", label: "Mark-LVIII/plugins/audio_core_history.py", language: "python" },
+  { relativePath: "audio_core_studio.py", label: "Mark-LVIII/plugins/audio_core_studio.py", language: "python" },
+] as const;
+
+function resolveConfinedFile(baseDir: string, relativePath: string): string {
+  const resolved = path.resolve(baseDir, relativePath);
+  if (!resolved.startsWith(baseDir + path.sep)) {
     throw new Error("Invalid bundle file path.");
   }
   return resolved;
+}
+
+function resolveBundleFile(relativePath: string): string {
+  return resolveConfinedFile(PYTHON_BUNDLE_DIR, relativePath);
+}
+
+function resolveMarkPluginFile(relativePath: string): string {
+  return resolveConfinedFile(MARK_LVIII_PLUGINS_DIR, relativePath);
 }
 
 function sanitizeFilename(input: string, fallback = "audio_transcript.wav"): string {
@@ -120,6 +139,7 @@ async function startServer() {
   app.get("/api/health", (_req, res) => {
     res.json({
       status: "ready",
+      version: "v1.0.68",
       previewEngine: "Gemini Audio Transcription",
       localBundle: "Flask + OpenAI Whisper + python-docx",
       hasApiKey: Boolean(process.env.GEMINI_API_KEY),
@@ -128,22 +148,37 @@ async function startServer() {
     });
   });
 
-  // Read the real Python bundle files for the in-app code viewer
+  // Read the real Python bundle & Mark-LVIII plugin files for the in-app code viewer
   app.get("/api/python-kit/files", (_req, res) => {
     try {
-      const files = BUNDLE_FILES.map((entry) => {
-        const fullPath = resolveBundleFile(entry.relativePath);
-        const content = fs.readFileSync(fullPath, "utf8");
-        const stats = fs.statSync(fullPath);
-        return {
-          path: entry.relativePath,
-          label: entry.label,
-          language: entry.language,
-          sizeBytes: stats.size,
-          lines: content.split(/\r?\n/).length,
-          content,
-        };
-      });
+      const files = [
+        ...BUNDLE_FILES.map((entry) => {
+          const fullPath = resolveBundleFile(entry.relativePath);
+          const content = fs.readFileSync(fullPath, "utf8");
+          const stats = fs.statSync(fullPath);
+          return {
+            path: entry.relativePath,
+            label: entry.label,
+            language: entry.language,
+            sizeBytes: stats.size,
+            lines: content.split(/\r?\n/).length,
+            content,
+          };
+        }),
+        ...MARK_PLUGIN_FILES.map((entry) => {
+          const fullPath = resolveMarkPluginFile(entry.relativePath);
+          const content = fs.readFileSync(fullPath, "utf8");
+          const stats = fs.statSync(fullPath);
+          return {
+            path: `mark-lviii-plugins/${entry.relativePath}`,
+            label: entry.label,
+            language: entry.language,
+            sizeBytes: stats.size,
+            lines: content.split(/\r?\n/).length,
+            content,
+          };
+        }),
+      ];
       res.json({ files });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to load Python kit files.";
@@ -151,7 +186,7 @@ async function startServer() {
     }
   });
 
-  // Download the complete ready-to-install Python Flask app as a .zip
+  // Download the complete ready-to-install Python Flask app + Mark-LVIII plugins as a .zip
   app.get("/api/download-python-kit", async (_req, res) => {
     try {
       const zip = new JSZip();
@@ -164,6 +199,12 @@ async function startServer() {
         const fullPath = resolveBundleFile(entry.relativePath);
         const content = fs.readFileSync(fullPath);
         folder.file(entry.relativePath, content);
+      }
+
+      for (const entry of MARK_PLUGIN_FILES) {
+        const fullPath = resolveMarkPluginFile(entry.relativePath);
+        const content = fs.readFileSync(fullPath);
+        folder.file(`mark-lviii-plugins/${entry.relativePath}`, content);
       }
 
       // Include empty temp/.gitkeep so the folder structure matches README

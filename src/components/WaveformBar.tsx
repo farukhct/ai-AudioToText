@@ -5,9 +5,18 @@ interface WaveformBarProps {
   recording: boolean;
   hasFile: boolean;
   stream: MediaStream | null;
+  heightClass?: string;
+  className?: string;
 }
 
-export function WaveformBar({ active, recording, hasFile, stream }: WaveformBarProps) {
+export function WaveformBar({
+  active,
+  recording,
+  hasFile,
+  stream,
+  heightClass = "h-[52px]",
+  className = "",
+}: WaveformBarProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -110,7 +119,7 @@ export function WaveformBar({ active, recording, hasFile, stream }: WaveformBarP
       ref={canvasRef}
       width={780}
       height={52}
-      className="w-full h-[52px] block bg-[#020814]/85 border border-[#00f0ff]/25"
+      className={`w-full block bg-[#020814]/85 border border-[#00f0ff]/25 ${heightClass} ${className}`}
       aria-label="Audio waveform visualizer"
     />
   );

@@ -1,0 +1,40 @@
+# ── AUDIO // CORE Offline Bundle — ignore secrets, temp uploads, and caches ───
+# Every comment stays on its own line so git matches every pattern reliably.
+
+# ── Secrets and credentials ───────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+**/token*.json
+**/client_secret*.json
+*credentials*.json
+
+# ── Runtime output & temporary audio files ────────────────────────────────────
+temp/*
+!temp/.gitkeep
+logs/
+*.log
+
+# ── Python build & cache noise ────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── Editors and operating systems ─────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
