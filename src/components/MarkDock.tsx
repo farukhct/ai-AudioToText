@@ -230,6 +230,7 @@ export function MarkDock({
   }> = [
     { id: "setup", label: "SETUP", icon: <Settings className="w-3.5 h-3.5" /> },
     { id: "controls", label: "CTRL", icon: <SlidersHorizontal className="w-3.5 h-3.5" /> },
+    { id: "voice", label: "VOICE", icon: <Mic className="w-3.5 h-3.5" /> },
     { id: "look", label: "LOOK", icon: <Palette className="w-3.5 h-3.5" /> },
     { id: "plugins", label: "PLUGINS", icon: <Puzzle className="w-3.5 h-3.5" /> },
     { id: "memory", label: "MEMORY", icon: <Brain className="w-3.5 h-3.5" /> },

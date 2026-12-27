@@ -1,11 +1,25 @@
-import { useEffect, useState } from "react";
-import { Download, FileText, RotateCcw, Volume2 } from "lucide-react";
+import { type ChangeEvent, useEffect, useRef, useState } from "react";
+import { Download, FileText, RotateCcw, Upload, Volume2 } from "lucide-react";
 import {
   apiFetch,
   isBinaryResponse,
   readJsonResponse,
   SessionAuthError,
 } from "../lib/http";
+import {
+  ALLOWED_TEXT_EXTS,
+  formatBytes,
+  getFileExt,
+  inspectTextFile,
+  iterTextFileChunks,
+  MAX_FILE_BYTES,
+  MAX_TEXT_CHARS,
+  normalizeTextSourceFile,
+  splitTextIntoChunks,
+  TEXT_ACCEPT_ATTR,
+  TTS_CHUNK_CHARS,
+} from "../lib/mediaLimits";
+import { concatWavBlobs } from "../lib/wavUtils";
 
 export interface TtsTelemetry {
   voice: string;
@@ -47,7 +61,7 @@ const STYLES = [
   { value: "Energetic and upbeat presenter", label: "Upbeat" },
 ] as const;
 
-const MAX_CHARS = 5000;
+const MAX_CHARS = MAX_TEXT_CHARS;
 
 export function TextToAudioView({
   initialTranscript = "",
@@ -56,16 +70,22 @@ export function TextToAudioView({
   onAuthError,
 }: TextToAudioViewProps) {
   const [text, setText] = useState("");
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [isLargePreview, setIsLargePreview] = useState(false);
+  const [fileCharCount, setFileCharCount] = useState(0);
+  const [readingFile, setReadingFile] = useState(false);
   const [voice, setVoice] = useState<string>("Kore");
   const [language, setLanguage] = useState<string>("en-US");
   const [style, setStyle] = useState<string>("");
   const [generating, setGenerating] = useState(false);
+  const [progressLabel, setProgressLabel] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioSizeBytes, setAudioSizeBytes] = useState<number | null>(null);
   const [audioDuration, setAudioDuration] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const charCount = text.length;
+  const charCount = isLargePreview ? fileCharCount : text.length;
   const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0;
 
   useEffect(() => {
@@ -104,38 +124,108 @@ export function TextToAudioView({
       return;
     }
     const clipped = trimmed.slice(0, MAX_CHARS);
+    setUploadedFile(null);
+    setIsLargePreview(false);
+    setFileCharCount(clipped.length);
     setText(clipped);
     setErrorMsg(null);
     onNotify(
       trimmed.length > MAX_CHARS
-        ? "Loaded first 5,000 characters from current transcript."
+        ? `Loaded first ${MAX_CHARS.toLocaleString()} characters from current transcript.`
         : "Loaded current transcript into Text to Audio."
     );
   };
 
+  const handleFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = "";
+    if (!file) return;
+
+    const ext = getFileExt(file.name);
+    if (!(ALLOWED_TEXT_EXTS as readonly string[]).includes(ext)) {
+      setErrorMsg(
+        `Unsupported text format (.${ext || "unknown"}). Allowed: ${ALLOWED_TEXT_EXTS.map((x) => `.${x}`).join(", ")}.`
+      );
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setErrorMsg(`File exceeds the 5 GB limit (${formatBytes(file.size)} selected).`);
+      return;
+    }
+
+    setErrorMsg(null);
+    setReadingFile(true);
+    try {
+      const readableFile = await normalizeTextSourceFile(file);
+      const info = await inspectTextFile(readableFile);
+      if (info.exceedsCharLimit) {
+        setErrorMsg(`File exceeds the ${MAX_CHARS.toLocaleString()}-character limit.`);
+        return;
+      }
+      setUploadedFile(readableFile);
+      setIsLargePreview(info.isLargePreview);
+      setFileCharCount(info.charCount);
+      setText(info.previewText);
+      onNotify(`Loaded ${file.name} (${formatBytes(file.size)} · ${info.charCount.toLocaleString()} chars).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Could not read uploaded file.");
+    } finally {
+      setReadingFile(false);
+    }
+  };
+
   const handleGenerate = async () => {
+    const useStreaming = Boolean(uploadedFile && isLargePreview);
     const cleanText = text.trim();
-    if (!cleanText || generating) return;
+    if ((!useStreaming && !cleanText) || generating || readingFile) return;
 
     setErrorMsg(null);
     setGenerating(true);
+    setProgressLabel("Preparing...");
 
     try {
-      const res = await apiFetch("/api/text-to-audio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: cleanText, voice, language, style }),
-      });
+      const wavBlobs: Blob[] = [];
+      const totalChars = Math.max(1, useStreaming ? fileCharCount : cleanText.length);
+      const estChunks = Math.max(1, Math.ceil(totalChars / TTS_CHUNK_CHARS));
 
-      if (!res.ok || !isBinaryResponse(res, "audio")) {
-        const data = await readJsonResponse<{ error?: string }>(
-          res,
-          "Could not generate audio."
-        );
-        throw new Error(data.error || "Could not generate audio.");
+      const sendChunk = async (chunkText: string, label: string) => {
+        setProgressLabel(label);
+        const res = await apiFetch("/api/text-to-audio", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: chunkText, voice, language, style }),
+        });
+
+        if (!res.ok || !isBinaryResponse(res, "audio")) {
+          const data = await readJsonResponse<{ error?: string }>(
+            res,
+            "Could not generate audio."
+          );
+          throw new Error(data.error || "Could not generate audio.");
+        }
+        wavBlobs.push(await res.blob());
+      };
+
+      if (useStreaming && uploadedFile) {
+        let idx = 0;
+        for await (const { text: chunkText, charsProcessed } of iterTextFileChunks(
+          uploadedFile,
+          TTS_CHUNK_CHARS,
+          MAX_CHARS
+        )) {
+          idx++;
+          const pct = Math.min(99, Math.round((charsProcessed / totalChars) * 100));
+          await sendChunk(chunkText, `Chunk ${idx} / ~${estChunks} (${pct}%)`);
+        }
+      } else {
+        const chunks = splitTextIntoChunks(cleanText, TTS_CHUNK_CHARS);
+        for (let i = 0; i < chunks.length; i++) {
+          const pct = Math.round(((i + 1) / chunks.length) * 100);
+          await sendChunk(chunks[i], chunks.length === 1 ? "SYNTHESIZING..." : `Chunk ${i + 1}/${chunks.length} (${pct}%)`);
+        }
       }
 
-      const blob = await res.blob();
+      const blob = await concatWavBlobs(wavBlobs);
       const nextUrl = URL.createObjectURL(blob);
 
       if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -143,12 +233,14 @@ export function TextToAudioView({
       setAudioSizeBytes(blob.size);
       setAudioDuration(null);
 
-      const probe = new Audio(nextUrl);
+      const probe = new Audio();
+      probe.preload = "metadata";
       probe.addEventListener("loadedmetadata", () => {
         if (Number.isFinite(probe.duration)) {
           setAudioDuration(probe.duration);
         }
       });
+      probe.src = nextUrl;
 
       onNotify("Audio generated. Press play or download WAV.");
     } catch (err) {
@@ -158,6 +250,7 @@ export function TextToAudioView({
       setErrorMsg(err instanceof Error ? err.message : "Text-to-audio generation failed.");
     } finally {
       setGenerating(false);
+      setProgressLabel(null);
     }
   };
 
@@ -194,6 +287,23 @@ export function TextToAudioView({
         </h2>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={TEXT_ACCEPT_ATTR}
+            onChange={handleFileUpload}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={readingFile || generating}
+            className="px-2 py-0.5 border border-[#00f0ff]/35 bg-[#020814]/80 hover:border-[#00f0ff] hover:text-white font-hud-mono text-[10px] text-[#9be4f8] flex items-center gap-1 disabled:opacity-40 whitespace-nowrap transition-colors"
+            title="Upload text file (max 5 GB / 50M chars)"
+          >
+            <Upload className="w-2.5 h-2.5" />
+            <span>{readingFile ? "Reading..." : "Upload"}</span>
+          </button>
           <button
             type="button"
             onClick={handleLoadTranscript}
@@ -208,7 +318,12 @@ export function TextToAudioView({
           </button>
           <button
             type="button"
-            onClick={handleClear}
+            onClick={() => {
+              setUploadedFile(null);
+              setIsLargePreview(false);
+              setFileCharCount(0);
+              handleClear();
+            }}
             className="px-1.5 py-0.5 border border-[#00f0ff]/25 bg-[#020814]/80 hover:border-red-400/70 hover:text-red-200 font-hud-mono text-[10px] text-[#7ab6cc] inline-flex items-center justify-center transition-colors"
             aria-label="Clear text to audio"
             title="Clear"
@@ -221,9 +336,14 @@ export function TextToAudioView({
       {/* Script Input */}
       <textarea
         value={text}
-        onChange={(e) => setText(e.target.value.slice(0, MAX_CHARS))}
-        maxLength={MAX_CHARS}
-        placeholder="Type or paste text to synthesize into WAV speech..."
+        onChange={(e) => {
+          const val = e.target.value.slice(0, MAX_CHARS);
+          setUploadedFile(null);
+          setIsLargePreview(false);
+          setFileCharCount(val.length);
+          setText(val);
+        }}
+        placeholder="Type, paste, or upload a text file to synthesize into WAV speech..."
         className="flex-1 min-h-[72px] w-full bg-[#020814]/90 border border-[#00f0ff]/30 px-2.5 py-2 font-hud-mono text-xs leading-relaxed text-[#e6f9ff] placeholder:text-[#4e8599] focus:outline-none focus:border-[#00f0ff] focus:shadow-[0_0_12px_rgba(0,240,255,0.2)] resize-none"
         spellCheck
       />
@@ -299,7 +419,7 @@ export function TextToAudioView({
         <button
           type="button"
           onClick={handleGenerate}
-          disabled={!text.trim() || generating}
+          disabled={(!text.trim() && !(uploadedFile && isLargePreview)) || generating || readingFile}
           className="hud-btn-cut flex-1 py-2 px-3 bg-gradient-to-r from-[#008ea8] via-[#00f0ff] to-[#008ea8] text-[#021020] font-display text-[10.5px] font-extrabold tracking-[0.13em] uppercase flex items-center justify-center gap-1.5 shadow-[0_0_16px_rgba(0,240,255,0.38)] hover:brightness-110 transition-all disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
         >
           <span className="inline-flex items-center justify-center shrink-0">
@@ -313,7 +433,7 @@ export function TextToAudioView({
               <Volume2 key="tts-icon" className="w-3.5 h-3.5" />
             )}
           </span>
-          <span>{generating ? "SYNTHESIZING..." : "GENERATE AUDIO"}</span>
+          <span>{generating ? progressLabel || "SYNTHESIZING..." : "GENERATE AUDIO"}</span>
         </button>
 
         <button

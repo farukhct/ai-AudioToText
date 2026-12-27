@@ -1,7 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import fs from "fs";
+import os from "os";
 import path from "path";
+import crypto from "crypto";
 import multer from "multer";
 import JSZip from "jszip";
 import {
@@ -39,6 +41,15 @@ const audioAi = new GoogleGenAI({
   },
 });
 
+const MAX_FILE_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
+const MAX_FILE_MB = 5120;
+const MAX_TEXT_CHARS = 50_000_000;
+const INLINE_AUDIO_LIMIT_BYTES = 20 * 1024 * 1024; // 20 MB inline base64 threshold
+const TTS_CHUNK_CHARS = 4_500;
+const MAX_RIFF_DATA_BYTES = 0xffffffff - 36;
+const UPLOAD_TEMP_DIR = path.join(os.tmpdir(), "audio-core-uploads");
+fs.mkdirSync(UPLOAD_TEMP_DIR, { recursive: true });
+
 const ALLOWED_EXTENSIONS = new Set([
   ".mp3",
   ".wav",
@@ -47,6 +58,10 @@ const ALLOWED_EXTENSIONS = new Set([
   ".flac",
   ".mp4",
   ".webm",
+  ".aac",
+  ".wma",
+  ".mkv",
+  ".mov",
 ]);
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -57,6 +72,10 @@ const MIME_BY_EXT: Record<string, string> = {
   ".flac": "audio/flac",
   ".mp4": "audio/mp4",
   ".webm": "audio/webm",
+  ".aac": "audio/aac",
+  ".wma": "audio/x-ms-wma",
+  ".mkv": "video/x-matroska",
+  ".mov": "video/quicktime",
 };
 
 const LANGUAGE_LABELS: Record<string, string> = {
@@ -106,10 +125,116 @@ function sanitizeFilename(input: string, fallback = "audio_transcript.wav"): str
   return base.slice(0, 120) || fallback;
 }
 
+function splitServerTextChunks(text: string, maxChars = TTS_CHUNK_CHARS): string[] {
+  const cleaned = text.trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= maxChars) return [cleaned];
+
+  const chunks: string[] = [];
+  let cursor = 0;
+  while (cursor < cleaned.length) {
+    while (cursor < cleaned.length && /\s/.test(cleaned[cursor])) cursor++;
+    if (cursor >= cleaned.length) break;
+
+    const remaining = cleaned.slice(cursor);
+    let splitAt = remaining.length;
+    if (remaining.length > maxChars) {
+      const minBreak = Math.floor(maxChars * 0.5);
+      const para = remaining.lastIndexOf("\n\n", maxChars);
+      const line = remaining.lastIndexOf("\n", maxChars);
+      const space = remaining.lastIndexOf(" ", maxChars);
+      if (para >= minBreak) splitAt = para + 2;
+      else if (line >= minBreak) splitAt = line + 1;
+      else {
+        let sentenceIdx = -1;
+        for (let i = maxChars; i >= minBreak; i--) {
+          const ch = remaining[i - 1];
+          if ((ch === "." || ch === "!" || ch === "?" || ch === "।") && (i === remaining.length || /\s/.test(remaining[i]))) {
+            sentenceIdx = i;
+            break;
+          }
+        }
+        if (sentenceIdx >= minBreak) splitAt = sentenceIdx;
+        else if (space >= minBreak) splitAt = space + 1;
+        else splitAt = maxChars;
+      }
+    }
+
+    const piece = remaining.slice(0, splitAt).trim();
+    if (piece) chunks.push(piece);
+    cursor += splitAt;
+  }
+  return chunks;
+}
+
+function concatWavBuffers(buffers: Buffer[]): Buffer {
+  if (buffers.length === 1) return buffers[0];
+
+  const parsed: Array<{ fmt: Buffer; data: Buffer }> = [];
+  let totalDataSize = 0;
+
+  for (const buf of buffers) {
+    if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+      throw new Error("Received an invalid WAV audio chunk from the speech service.");
+    }
+    let offset = 12;
+    let fmt: Buffer | null = null;
+    let data: Buffer | null = null;
+    while (offset + 8 <= buf.length) {
+      const id = buf.toString("ascii", offset, offset + 4);
+      const size = buf.readUInt32LE(offset + 4);
+      const start = offset + 8;
+      const end = Math.min(buf.length, start + size);
+      if (id === "fmt ") fmt = buf.subarray(start, end);
+      else if (id === "data") data = buf.subarray(start, end);
+      offset = start + size + (size % 2);
+    }
+    if (!fmt || !data) {
+      throw new Error("WAV audio chunk was missing required header sections.");
+    }
+    parsed.push({ fmt, data });
+    totalDataSize += data.length;
+    if (totalDataSize > MAX_RIFF_DATA_BYTES) {
+      throw new Error("Combined WAV audio exceeds the 4 GB standard RIFF/WAVE file limit.");
+    }
+  }
+
+  const fmt = parsed[0].fmt;
+  const fmtPad = fmt.length % 2;
+  const headerSize = 12 + 8 + fmt.length + fmtPad + 8;
+  const out = Buffer.allocUnsafe(headerSize + totalDataSize);
+  out.write("RIFF", 0, "ascii");
+  out.writeUInt32LE(headerSize - 8 + totalDataSize, 4);
+  out.write("WAVE", 8, "ascii");
+  out.write("fmt ", 12, "ascii");
+  out.writeUInt32LE(fmt.length, 16);
+  fmt.copy(out, 20);
+  if (fmtPad) out.writeUInt8(0, 20 + fmt.length);
+  const dataHeaderOffset = 20 + fmt.length + fmtPad;
+  out.write("data", dataHeaderOffset, "ascii");
+  out.writeUInt32LE(totalDataSize, dataHeaderOffset + 4);
+
+  let writePos = dataHeaderOffset + 8;
+  for (const part of parsed) {
+    part.data.copy(out, writePos);
+    writePos += part.data.length;
+  }
+  return out;
+}
+
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdir(UPLOAD_TEMP_DIR, { recursive: true }, (err) => cb(err, UPLOAD_TEMP_DIR));
+    },
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || "").toLowerCase();
+      const safeExt = ALLOWED_EXTENSIONS.has(ext) ? ext : ".bin";
+      cb(null, `${Date.now()}-${crypto.randomUUID()}${safeExt}`);
+    },
+  }),
   limits: {
-    fileSize: 25 * 1024 * 1024, // 25 MB limit for inline base64 preview transcription
+    fileSize: MAX_FILE_BYTES, // 5 GB max upload limit
   },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || "").toLowerCase();
@@ -127,7 +252,7 @@ const upload = multer({
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "4mb" }));
+  app.use(express.json({ limit: "64mb" }));
 
   // Prevent proxies/CDNs/browsers from caching API responses or stale HTML fallbacks
   app.use("/api", (_req, res, next) => {
@@ -143,7 +268,8 @@ async function startServer() {
       previewEngine: "Gemini Audio Transcription",
       localBundle: "Flask + OpenAI Whisper + python-docx",
       hasApiKey: Boolean(process.env.GEMINI_API_KEY),
-      maxUploadMb: 25,
+      maxUploadMb: MAX_FILE_MB,
+      maxChars: MAX_TEXT_CHARS,
       allowedExtensions: Array.from(ALLOWED_EXTENSIONS),
     });
   });
@@ -226,7 +352,7 @@ async function startServer() {
     }
   });
 
-  // Live audio transcription endpoint for the browser preview
+  // Live audio transcription endpoint (supports up to 5 GB via disk storage + Files API)
   app.post("/api/transcribe", (req, res) => {
     upload.single("audio")(req, res, async (uploadErr) => {
       if (uploadErr) {
@@ -236,7 +362,7 @@ async function startServer() {
             : 400;
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === "LIMIT_FILE_SIZE"
-            ? "Audio file exceeds the 25 MB browser preview limit. Use the downloadable local Python app for files up to 100 MB."
+            ? "Audio file exceeds the 5 GB upload limit."
             : uploadErr.message || "Invalid audio upload.";
         res.status(status).json({ error: msg });
         return;
@@ -248,7 +374,13 @@ async function startServer() {
         return;
       }
 
+      const cleanupLocal = () =>
+        fs.promises.unlink(file.path).catch(() => {
+          /* ignore cleanup failures */
+        });
+
       if (!process.env.GEMINI_API_KEY) {
+        await cleanupLocal();
         res.status(500).json({
           error:
             "GEMINI_API_KEY is not configured in Settings > Secrets. Add a key to use live browser transcription, or download the offline Python Whisper kit.",
@@ -279,17 +411,54 @@ async function startServer() {
         : "Format the transcript as clean, natural paragraphs with accurate punctuation. Do not include timestamps, commentary, or markdown headers.";
 
       const startedAt = Date.now();
+      let remoteFileName: string | null = null;
 
       try {
-        const base64Audio = file.buffer.toString("base64");
+        let audioInput:
+          | { type: "audio"; data: string; mime_type: string }
+          | { type: "audio"; uri: string; mime_type: string };
+
+        if (file.size <= INLINE_AUDIO_LIMIT_BYTES) {
+          const diskBytes = await fs.promises.readFile(file.path);
+          audioInput = {
+            type: "audio",
+            data: diskBytes.toString("base64"),
+            mime_type: mimeType,
+          };
+        } else {
+          let uploaded = await audioAi.files.upload({
+            file: file.path,
+            config: {
+              mimeType,
+              displayName: safeName,
+            },
+          });
+          remoteFileName = uploaded.name || null;
+
+          const pollDeadline = Date.now() + 180_000;
+          while (uploaded.state === "PROCESSING" && uploaded.name && Date.now() < pollDeadline) {
+            await new Promise((r) => setTimeout(r, 2000));
+            uploaded = await audioAi.files.get({ name: uploaded.name });
+          }
+
+          if (uploaded.state === "FAILED") {
+            throw new Error("Upstream audio file processing failed.");
+          }
+          if (!uploaded.uri) {
+            throw new Error("Uploaded audio file did not return a playable URI.");
+          }
+
+          audioInput = {
+            type: "audio",
+            uri: uploaded.uri,
+            mime_type: mimeType,
+          };
+        }
+
         const interaction = await audioAi.interactions.create({
           model: "gemini-3.5-transcribe",
           input: [
-            {
-              type: "audio",
-              data: base64Audio,
-              mime_type: mimeType,
-            },
+            audioInput,
             {
               type: "text",
               text: `Transcribe this audio verbatim. ${languageHint} ${formatInstruction}`,
@@ -311,6 +480,7 @@ async function startServer() {
           include_timestamps: includeTimestamps,
           processing_seconds: processingSeconds,
           word_count: wordCount,
+          char_count: transcriptText.length,
           engine: "Live Preview (Whisper Kit Match)",
         });
       } catch (error) {
@@ -323,6 +493,13 @@ async function startServer() {
             ? error.message
             : "Transcription failed due to an upstream service error.";
         res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
+      } finally {
+        await cleanupLocal();
+        if (remoteFileName) {
+          audioAi.files.delete({ name: remoteFileName }).catch(() => {
+            /* ignore remote cleanup errors */
+          });
+        }
       }
     });
   });
@@ -600,11 +777,13 @@ async function startServer() {
   app.post("/api/text-to-audio", async (req, res) => {
     const rawText = String(req.body?.text || "").trim();
     if (!rawText) {
-      res.status(400).json({ error: "Please enter text to convert to audio." });
+      res.status(400).json({ error: "Please enter text or upload a text file to convert to audio." });
       return;
     }
-    if (rawText.length > 5000) {
-      res.status(400).json({ error: "Text exceeds the 5,000-character limit per generation." });
+    if (rawText.length > MAX_TEXT_CHARS) {
+      res.status(400).json({
+        error: `Text exceeds the ${MAX_TEXT_CHARS.toLocaleString()}-character limit.`,
+      });
       return;
     }
 
@@ -624,40 +803,46 @@ async function startServer() {
     const style = String(req.body?.style || "").trim().slice(0, 120);
 
     try {
-      const inputBlock: {
-        type: "text";
-        text: string;
-        annotations?: Array<{ type: "speech_metadata"; style: string }>;
-      } = {
-        type: "text",
-        text: rawText,
-      };
-      if (style) {
-        inputBlock.annotations = [{ type: "speech_metadata", style }];
+      const chunks = splitServerTextChunks(rawText, TTS_CHUNK_CHARS);
+      const wavBuffers: Buffer[] = [];
+
+      for (const chunkText of chunks) {
+        const inputBlock: {
+          type: "text";
+          text: string;
+          annotations?: Array<{ type: "speech_metadata"; style: string }>;
+        } = {
+          type: "text",
+          text: chunkText,
+        };
+        if (style) {
+          inputBlock.annotations = [{ type: "speech_metadata", style }];
+        }
+
+        const interaction = await audioAi.interactions.create({
+          model: "gemini-3.8-flash-lite-tts",
+          input: [inputBlock],
+          response_format: { type: "audio" },
+          generation_config: {
+            speech_config: [
+              {
+                language,
+                voice,
+              },
+            ],
+          },
+          store: false,
+        });
+
+        const audio = interaction.output_audio;
+        if (!audio?.data) {
+          res.status(502).json({ error: "No audio data was returned by the speech service." });
+          return;
+        }
+        wavBuffers.push(Buffer.from(audio.data, "base64"));
       }
 
-      const interaction = await audioAi.interactions.create({
-        model: "gemini-3.8-flash-lite-tts",
-        input: [inputBlock],
-        response_format: { type: "audio" },
-        generation_config: {
-          speech_config: [
-            {
-              language,
-              voice,
-            },
-          ],
-        },
-        store: false,
-      });
-
-      const audio = interaction.output_audio;
-      if (!audio?.data) {
-        res.status(502).json({ error: "No audio data was returned by the speech service." });
-        return;
-      }
-
-      const wavBuffer = Buffer.from(audio.data, "base64");
+      const wavBuffer = concatWavBuffers(wavBuffers);
       res.setHeader("Content-Type", "audio/wav");
       res.setHeader("Content-Disposition", 'attachment; filename="audio_core_speech.wav"');
       res.setHeader("Content-Length", String(wavBuffer.length));

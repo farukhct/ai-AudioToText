@@ -15,6 +15,28 @@ This file records the complete development history, architectural decisions, bug
 
 ## Development & Update Log
 
+### 2026-12-27 — Added Google Calendar & Google Tasks Integration
+- **Type:** Feature | Integration | Workspace APIs
+- **Details:**
+  - Integrated real client-side **Google Calendar** (`calendar.events`) and **Google Tasks** (`tasks`) using Firebase Authentication (`firebase-applet-config.json`) with in-memory-only access token caching cleared on sign-out and automatic `401` re-authentication prompts.
+  - Added official-style **Sign in with Google** connect gates (`src/components/GoogleSignInButton.tsx`) inside both the Calendar and Task Manager modals—no fake or seeded Workspace data is ever displayed.
+  - Added **`GoogleCalendarPanel`** (search, range filters, create/edit/delete events, external links, loading skeletons, real empty states) and **`GoogleTasksPanel`** (task list switcher and creator, status filters, create/complete/edit/delete tasks with due dates and notes, loading skeletons, real empty states), keeping offline `Local` tabs available alongside.
+  - Enforced the elevated in-app **Confirmation Gate** (`z-[60]`) before every update, completion toggle, or deletion in Google Calendar and Google Tasks.
+  - Wired live synced Google Calendar events into `03 Upcoming Schedule`, active Google Tasks into `05 Active Tasks`, and added a quick **GOOGLE** status button in the top HUD header.
+- **Files Added/Modified:** `package.json`, `src/lib/googleAuth.ts`, `src/lib/googleWorkspace.ts`, `src/components/GoogleSignInButton.tsx`, `src/components/GoogleCalendarPanel.tsx`, `src/components/GoogleTasksPanel.tsx`, `src/components/CommandModals.tsx`, `src/App.tsx`, `NOTE.md`
+
+---
+
+### 2026-12-27 — Added Interactive Voice Command Module
+- **Type:** Feature | UX | Command Center
+- **Details:**
+  - Added a dedicated **Voice Command Module** (`src/lib/voiceCommands.ts`, `src/components/VoiceCommandModule.tsx`) accessible from the new circular `VOICE` button on the bottom **MarkDock**, the `Module` link in `09 Quick Actions`, and the `CTRL` modal.
+  - Upgraded browser speech recognition to stream live interim transcripts (`interimResults: true`), support multi-language selection (`en-US`, `en-GB`, `bn-BD`, `hi-IN`), and show real-time heard phrases under the center waveform bar.
+  - Added a typed command bar fallback (works even when browser SpeechRecognition is unavailable), grouped one-click built-in command presets (`Navigate`, `Actions`, `Smart Create`, `System`), smart parameterized intents (`add task ...`, `add event HH:MM ...`, `remember ...`, `weather ...`, `theme <preset>`, `say ...`), user-defined custom voice rules, and a persisted command history log (up to 40 entries with Undo support on clear).
+- **Files Added/Modified:** `src/types.ts`, `src/lib/voiceCommands.ts`, `src/components/VoiceCommandModule.tsx`, `src/components/CommandModals.tsx`, `src/components/MarkDock.tsx`, `src/App.tsx`, `NOTE.md`
+
+---
+
 ### 2026-12-27 — Rebuilt Command Center HUD in the `Mark-LVIII-main` Architecture
 - **Type:** UI / Architecture Redesign
 - **Details:**

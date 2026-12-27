@@ -32,9 +32,28 @@ import {
   X,
 } from "lucide-react";
 import { LOOK_THEME_META } from "../lib/commandData";
+import {
+  ALLOWED_AUDIO_EXTS,
+  ALLOWED_TEXT_EXTS,
+  formatBytes,
+  MAX_TEXT_CHARS,
+  TEXTAREA_DISPLAY_CAP,
+} from "../lib/mediaLimits";
+import type {
+  CalendarEventInput,
+  GoogleCalendarEvent,
+  GoogleTask,
+  GoogleTaskList,
+  TaskInput,
+} from "../lib/googleWorkspace";
+import { GoogleCalendarPanel } from "./GoogleCalendarPanel";
+import { GoogleTasksPanel } from "./GoogleTasksPanel";
+import { VoiceCommandModule } from "./VoiceCommandModule";
 import type {
   AlertItem,
   CommandSettings,
+  ConfirmRequest,
+  CustomVoiceRule,
   DeviceItem,
   HudStatus,
   LanguageCode,
@@ -51,6 +70,8 @@ import type {
   ScheduleEvent,
   ServerHealth,
   TaskItem,
+  VoiceCommandLang,
+  VoiceCommandLogEntry,
   WeatherState,
 } from "../types";
 
@@ -68,7 +89,8 @@ export type ActiveModalId =
   | "plugins"
   | "setup"
   | "controls"
-  | "screen";
+  | "screen"
+  | "voice";
 
 const TTS_VOICES = [
   { id: "Kore", label: "Kore (Clear Female)" },
@@ -203,21 +225,31 @@ interface CommandModalsProps {
   onCopyTranscript: () => void;
   onExportTxt: () => void;
   onExportDocx: () => void;
+  onDropAudioFile: (file: File) => void;
 
   // Text-to-Audio Studio
   ttsText: string;
+  ttsFile: File | null;
+  ttsCharCount: number;
+  ttsIsLargePreview: boolean;
+  ttsReadingFile: boolean;
   ttsVoice: string;
   ttsLanguage: string;
   ttsStyle: string;
   ttsGenerating: boolean;
+  ttsProgress: string | null;
   ttsAudioUrl: string | null;
   ttsError: string | null;
   onChangeTtsText: (val: string) => void;
+  onTriggerTtsUpload: () => void;
+  onDropTtsFile: (file: File) => void;
+  onClearTtsFile: () => void;
   onChangeTtsVoice: (val: string) => void;
   onChangeTtsLanguage: (val: string) => void;
   onChangeTtsStyle: (val: string) => void;
   onUseTranscriptForTts: () => void;
   onGenerateTts: () => void;
+  onCancelTts: () => void;
   onDownloadTtsWav: () => void;
   onClearTts: () => void;
 
@@ -250,6 +282,49 @@ interface CommandModalsProps {
   onToggleVoiceCommand: () => void;
   voiceActive: boolean;
   historyCount: number;
+
+  // Voice Command Module
+  speechSupported: boolean;
+  voiceInterim: string;
+  voiceLang: VoiceCommandLang;
+  voiceLog: VoiceCommandLogEntry[];
+  customVoiceRules: CustomVoiceRule[];
+  onChangeVoiceLang: (lang: VoiceCommandLang) => void;
+  onExecuteVoiceCommand: (rawText: string, source: "mic" | "text" | "preset") => void;
+  onClearVoiceLog: () => void;
+  onAddCustomVoiceRule: (phrase: string, actionId: CustomVoiceRule["actionId"]) => void;
+  onDeleteCustomVoiceRule: (id: string) => void;
+
+  // Google Workspace (Calendar & Tasks)
+  googleCheckingAuth: boolean;
+  googleNeedsAuth: boolean;
+  googleUserEmail: string | null;
+  googleIsSigningIn: boolean;
+  googleAuthNotice: string | null;
+  onGoogleSignIn: () => void;
+  onGoogleSignOut: () => void;
+  googleEvents: GoogleCalendarEvent[];
+  googleCalendarTitle: string | null;
+  googleCalendarTimeZone: string | null;
+  googleEventsLastSyncedAt: string | null;
+  googleEventsLoading: boolean;
+  googleEventsError: string | null;
+  onRefreshGoogleEvents: () => void;
+  onCreateGoogleEvent: (input: CalendarEventInput) => Promise<void>;
+  onUpdateGoogleEvent: (eventId: string, input: CalendarEventInput) => Promise<void>;
+  onDeleteGoogleEvent: (eventId: string) => Promise<void>;
+  googleTaskLists: GoogleTaskList[];
+  googleSelectedListId: string;
+  onSelectGoogleTaskList: (listId: string) => void;
+  onCreateGoogleTaskList: (title: string) => Promise<void>;
+  googleTasks: GoogleTask[];
+  googleTasksLoading: boolean;
+  googleTasksError: string | null;
+  onRefreshGoogleTasks: () => void;
+  onCreateGoogleTask: (input: TaskInput) => Promise<void>;
+  onUpdateGoogleTask: (taskId: string, patch: Partial<TaskInput>) => Promise<void>;
+  onDeleteGoogleTask: (taskId: string) => Promise<void>;
+  onRequestConfirm: (req: ConfirmRequest) => void;
 }
 
 export function CommandModals(props: CommandModalsProps) {
@@ -269,6 +344,8 @@ export function CommandModals(props: CommandModalsProps) {
   const [memKey, setMemKey] = useState("");
   const [memValue, setMemValue] = useState("");
   const [memSearch, setMemSearch] = useState("");
+  const [calendarSource, setCalendarSource] = useState<"google" | "local">("google");
+  const [tasksSource, setTasksSource] = useState<"google" | "local">("google");
 
   useEffect(() => {
     setCityInput(props.weather.city);
@@ -279,10 +356,59 @@ export function CommandModals(props: CommandModalsProps) {
   if (props.activeModal === "calendar") {
     return (
       <ModalShell
-        title="Schedule & Calendar"
+        title="Google Calendar & Schedule"
         icon={<Calendar className="w-4 h-4" />}
         onClose={props.onClose}
+        wide
       >
+        <div className="flex items-center gap-1.5 mb-3 pb-2 border-b border-[var(--hud-cyan)]/22">
+          <button
+            type="button"
+            onClick={() => setCalendarSource("google")}
+            className={`px-3 py-1 border font-display text-[10px] font-bold tracking-[0.12em] uppercase whitespace-nowrap ${
+              calendarSource === "google"
+                ? "border-[var(--hud-cyan)] bg-[var(--hud-cyan)]/16 text-white"
+                : "border-[var(--hud-cyan)]/22 bg-[#00070d]/70 text-[#8bc8db] hover:text-white"
+            }`}
+          >
+            Google Calendar
+          </button>
+          <button
+            type="button"
+            onClick={() => setCalendarSource("local")}
+            className={`px-3 py-1 border font-display text-[10px] font-bold tracking-[0.12em] uppercase whitespace-nowrap ${
+              calendarSource === "local"
+                ? "border-[var(--hud-cyan)] bg-[var(--hud-cyan)]/16 text-white"
+                : "border-[var(--hud-cyan)]/22 bg-[#00070d]/70 text-[#8bc8db] hover:text-white"
+            }`}
+          >
+            {`Local (${props.schedule.length})`}
+          </button>
+        </div>
+
+        {calendarSource === "google" ? (
+          <GoogleCalendarPanel
+            isCheckingAuth={props.googleCheckingAuth}
+            needsAuth={props.googleNeedsAuth}
+            userEmail={props.googleUserEmail}
+            isSigningIn={props.googleIsSigningIn}
+            authNotice={props.googleAuthNotice}
+            onSignIn={props.onGoogleSignIn}
+            onSignOut={props.onGoogleSignOut}
+            events={props.googleEvents}
+            calendarTitle={props.googleCalendarTitle}
+            calendarTimeZone={props.googleCalendarTimeZone}
+            lastSyncedAt={props.googleEventsLastSyncedAt}
+            loading={props.googleEventsLoading}
+            error={props.googleEventsError}
+            onRefresh={props.onRefreshGoogleEvents}
+            onCreateEvent={props.onCreateGoogleEvent}
+            onUpdateEvent={props.onUpdateGoogleEvent}
+            onDeleteEvent={props.onDeleteGoogleEvent}
+            onRequestConfirm={props.onRequestConfirm}
+          />
+        ) : (
+        <>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -373,6 +499,8 @@ export function CommandModals(props: CommandModalsProps) {
             ))
           )}
         </div>
+        </>
+        )}
       </ModalShell>
     );
   }
@@ -448,10 +576,60 @@ export function CommandModals(props: CommandModalsProps) {
   if (props.activeModal === "tasks") {
     return (
       <ModalShell
-        title="Active Tasks"
+        title="Google Tasks & Task Manager"
         icon={<CheckSquare className="w-4 h-4" />}
         onClose={props.onClose}
+        wide
       >
+        <div className="flex items-center gap-1.5 mb-3 pb-2 border-b border-[var(--hud-cyan)]/22">
+          <button
+            type="button"
+            onClick={() => setTasksSource("google")}
+            className={`px-3 py-1 border font-display text-[10px] font-bold tracking-[0.12em] uppercase whitespace-nowrap ${
+              tasksSource === "google"
+                ? "border-[var(--hud-cyan)] bg-[var(--hud-cyan)]/16 text-white"
+                : "border-[var(--hud-cyan)]/22 bg-[#00070d]/70 text-[#8bc8db] hover:text-white"
+            }`}
+          >
+            Google Tasks
+          </button>
+          <button
+            type="button"
+            onClick={() => setTasksSource("local")}
+            className={`px-3 py-1 border font-display text-[10px] font-bold tracking-[0.12em] uppercase whitespace-nowrap ${
+              tasksSource === "local"
+                ? "border-[var(--hud-cyan)] bg-[var(--hud-cyan)]/16 text-white"
+                : "border-[var(--hud-cyan)]/22 bg-[#00070d]/70 text-[#8bc8db] hover:text-white"
+            }`}
+          >
+            {`Local (${props.tasks.length})`}
+          </button>
+        </div>
+
+        {tasksSource === "google" ? (
+          <GoogleTasksPanel
+            isCheckingAuth={props.googleCheckingAuth}
+            needsAuth={props.googleNeedsAuth}
+            userEmail={props.googleUserEmail}
+            isSigningIn={props.googleIsSigningIn}
+            authNotice={props.googleAuthNotice}
+            onSignIn={props.onGoogleSignIn}
+            onSignOut={props.onGoogleSignOut}
+            taskLists={props.googleTaskLists}
+            selectedListId={props.googleSelectedListId}
+            onSelectList={props.onSelectGoogleTaskList}
+            onCreateList={props.onCreateGoogleTaskList}
+            tasks={props.googleTasks}
+            loading={props.googleTasksLoading}
+            error={props.googleTasksError}
+            onRefresh={props.onRefreshGoogleTasks}
+            onCreateTask={props.onCreateGoogleTask}
+            onUpdateTask={props.onUpdateGoogleTask}
+            onDeleteTask={props.onDeleteGoogleTask}
+            onRequestConfirm={props.onRequestConfirm}
+          />
+        ) : (
+        <>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -523,6 +701,8 @@ export function CommandModals(props: CommandModalsProps) {
             </div>
           ))}
         </div>
+        </>
+        )}
       </ModalShell>
     );
   }
@@ -1100,22 +1280,30 @@ export function CommandModals(props: CommandModalsProps) {
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => props.onOpenModal("voice")}
+              className="px-3 py-2 border border-[var(--hud-cyan)]/40 bg-[#00070d]/85 text-white hover:border-[var(--hud-cyan)] flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Mic className="w-3.5 h-3.5 text-[var(--hud-cyan)]" />
+              <span>Voice Module</span>
+            </button>
             <button
               type="button"
               onClick={() => {
                 props.onClose();
                 props.onToggleVoiceCommand();
               }}
-              className="px-3 py-2 border border-[var(--hud-cyan)]/40 bg-[#00070d]/85 text-white hover:border-[var(--hud-cyan)] flex items-center justify-center gap-1.5"
+              className="px-3 py-2 border border-[var(--hud-cyan)]/40 bg-[#00070d]/85 text-white hover:border-[var(--hud-cyan)] flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
               <Mic className="w-3.5 h-3.5 text-[var(--hud-cyan)]" />
-              <span>{props.voiceActive ? "Stop Voice" : "Voice Command"}</span>
+              <span>{props.voiceActive ? "Stop Voice" : "Quick Mic"}</span>
             </button>
             <button
               type="button"
               onClick={() => props.onOpenModal("calendar")}
-              className="px-3 py-2 border border-[var(--hud-cyan)]/40 bg-[#00070d]/85 text-white hover:border-[var(--hud-cyan)] flex items-center justify-center gap-1.5"
+              className="px-3 py-2 border border-[var(--hud-cyan)]/40 bg-[#00070d]/85 text-white hover:border-[var(--hud-cyan)] flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
               <Calendar className="w-3.5 h-3.5 text-[var(--hud-cyan)]" />
               <span>Open Calendar</span>
@@ -1126,7 +1314,7 @@ export function CommandModals(props: CommandModalsProps) {
                 props.onClose();
                 props.onSystemScan();
               }}
-              className="px-3 py-2 border border-[var(--hud-cyan)]/40 bg-[#00070d]/85 text-white hover:border-[var(--hud-cyan)] flex items-center justify-center gap-1.5"
+              className="px-3 py-2 border border-[var(--hud-cyan)]/40 bg-[#00070d]/85 text-white hover:border-[var(--hud-cyan)] flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
               <Radar className={`w-3.5 h-3.5 text-[var(--hud-cyan)] ${props.scanning ? "animate-spin" : ""}`} />
               <span>System Scan</span>
@@ -1394,22 +1582,178 @@ export function CommandModals(props: CommandModalsProps) {
   }
 
   if (props.activeModal === "stt") {
-    const busy = props.status === "transcribing";
-    const wordCount = props.transcript.trim() ? props.transcript.trim().split(/\s+/).length : 0;
+    return (
+      <SttStudioModal
+        audioFile={props.audioFile}
+        audioUrl={props.audioUrl}
+        modelSize={props.modelSize}
+        language={props.language}
+        includeTimestamps={props.includeTimestamps}
+        status={props.status}
+        decodeProgress={props.decodeProgress}
+        transcript={props.transcript}
+        copied={props.copied}
+        exportingDocx={props.exportingDocx}
+        errorMsg={props.errorMsg}
+        recording={props.recording}
+        onClose={props.onClose}
+        onTriggerUpload={props.onTriggerUpload}
+        onDropAudioFile={props.onDropAudioFile}
+        onClearAudio={props.onClearAudio}
+        onToggleRecording={props.onToggleRecording}
+        onChangeModel={props.onChangeModel}
+        onChangeLanguage={props.onChangeLanguage}
+        onChangeTimestamps={props.onChangeTimestamps}
+        onTranscribe={props.onTranscribe}
+        onChangeTranscript={props.onChangeTranscript}
+        onCopyTranscript={props.onCopyTranscript}
+        onExportTxt={props.onExportTxt}
+        onExportDocx={props.onExportDocx}
+      />
+    );
+  }
+
+  if (props.activeModal === "tts") {
+    return (
+      <TtsStudioModal
+        transcript={props.transcript}
+        ttsText={props.ttsText}
+        ttsFile={props.ttsFile}
+        ttsCharCount={props.ttsCharCount}
+        ttsIsLargePreview={props.ttsIsLargePreview}
+        ttsReadingFile={props.ttsReadingFile}
+        ttsVoice={props.ttsVoice}
+        ttsLanguage={props.ttsLanguage}
+        ttsStyle={props.ttsStyle}
+        ttsGenerating={props.ttsGenerating}
+        ttsProgress={props.ttsProgress}
+        ttsAudioUrl={props.ttsAudioUrl}
+        ttsError={props.ttsError}
+        onClose={props.onClose}
+        onChangeTtsText={props.onChangeTtsText}
+        onTriggerTtsUpload={props.onTriggerTtsUpload}
+        onDropTtsFile={props.onDropTtsFile}
+        onClearTtsFile={props.onClearTtsFile}
+        onChangeTtsVoice={props.onChangeTtsVoice}
+        onChangeTtsLanguage={props.onChangeTtsLanguage}
+        onChangeTtsStyle={props.onChangeTtsStyle}
+        onUseTranscriptForTts={props.onUseTranscriptForTts}
+        onGenerateTts={props.onGenerateTts}
+        onCancelTts={props.onCancelTts}
+        onDownloadTtsWav={props.onDownloadTtsWav}
+        onClearTts={props.onClearTts}
+      />
+    );
+  }
+
+  if (props.activeModal === "voice") {
     return (
       <ModalShell
-        title="Audio-to-Text Studio"
+        title="Voice Command Module"
         icon={<Mic className="w-4 h-4" />}
         onClose={props.onClose}
         wide
       >
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 border border-[#00f0ff]/25 bg-[#020814]/80 p-3">
+        <VoiceCommandModule
+          speechSupported={props.speechSupported}
+          voiceActive={props.voiceActive}
+          voiceInterim={props.voiceInterim}
+          voiceLang={props.voiceLang}
+          freeHand={props.settings.freeHand}
+          speakResponses={props.settings.speakResponses}
+          stopped={props.status === "stopped"}
+          voiceLog={props.voiceLog}
+          customRules={props.customVoiceRules}
+          onToggleVoice={props.onToggleVoiceCommand}
+          onChangeLang={props.onChangeVoiceLang}
+          onToggleFreeHand={() => props.onToggleSetting("freeHand")}
+          onToggleSpeak={() => props.onToggleSetting("speakResponses")}
+          onExecuteCommand={props.onExecuteVoiceCommand}
+          onClearLog={props.onClearVoiceLog}
+          onAddCustomRule={props.onAddCustomVoiceRule}
+          onDeleteCustomRule={props.onDeleteCustomVoiceRule}
+        />
+      </ModalShell>
+    );
+  }
+
+  return null;
+}
+
+interface SttStudioModalProps {
+  audioFile: File | null;
+  audioUrl: string | null;
+  modelSize: ModelSize;
+  language: LanguageCode;
+  includeTimestamps: boolean;
+  status: HudStatus;
+  decodeProgress: number;
+  transcript: string;
+  copied: boolean;
+  exportingDocx: boolean;
+  errorMsg: string | null;
+  recording: boolean;
+  onClose: () => void;
+  onTriggerUpload: () => void;
+  onDropAudioFile: (file: File) => void;
+  onClearAudio: () => void;
+  onToggleRecording: () => void;
+  onChangeModel: (m: ModelSize) => void;
+  onChangeLanguage: (l: LanguageCode) => void;
+  onChangeTimestamps: (checked: boolean) => void;
+  onTranscribe: () => void;
+  onChangeTranscript: (val: string) => void;
+  onCopyTranscript: () => void;
+  onExportTxt: () => void;
+  onExportDocx: () => void;
+}
+
+function SttStudioModal(props: SttStudioModalProps) {
+  const [dragOver, setDragOver] = useState(false);
+  const busy = props.status === "transcribing";
+  const wordCount = props.transcript.trim() ? props.transcript.trim().split(/\s+/).length : 0;
+
+  return (
+    <ModalShell
+      title="Audio-to-Text Studio"
+      icon={<Mic className="w-4 h-4" />}
+      onClose={props.onClose}
+      wide
+    >
+      <div className="space-y-3">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            const file = e.dataTransfer.files?.[0];
+            if (file) props.onDropAudioFile(file);
+          }}
+          className={`flex flex-col gap-2 border p-3 transition-colors ${
+            dragOver
+              ? "border-[#00f0ff] bg-[#00f0ff]/12"
+              : "border-[#00f0ff]/25 border-dashed bg-[#020814]/80"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <FileAudio className="w-4 h-4 text-[#00f0ff] shrink-0" />
-              <span className="font-hud-mono text-xs text-white truncate">
-                {props.audioFile ? props.audioFile.name : "No audio file loaded yet"}
-              </span>
+              <div className="min-w-0">
+                <div className="font-hud-mono text-xs text-white truncate">
+                  {props.audioFile
+                    ? props.audioFile.name
+                    : "Drop an audio file here or click Upload Audio"}
+                </div>
+                <div className="font-hud-mono text-[10px] text-[#7ab6cc]">
+                  {props.audioFile
+                    ? `${formatBytes(props.audioFile.size)} · Max 5 GB`
+                    : `${ALLOWED_AUDIO_EXTS.map((e) => `.${e}`).join(" ")} · Max 5 GB`}
+                </div>
+              </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -1418,7 +1762,7 @@ export function CommandModals(props: CommandModalsProps) {
                 className="px-2.5 py-1 border border-[#00f0ff]/45 bg-[#00f0ff]/12 text-[#8ef7ff] font-hud-mono text-[11px] flex items-center gap-1 hover:bg-[#00f0ff]/22"
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>Select Audio</span>
+                <span>Upload Audio</span>
               </button>
               <button
                 type="button"
@@ -1443,112 +1787,152 @@ export function CommandModals(props: CommandModalsProps) {
               )}
             </div>
           </div>
+        </div>
 
-          {props.audioUrl && (
-            <audio src={props.audioUrl} controls className="w-full h-9 accent-[#00f0ff]" />
+        {props.audioUrl && (
+          <audio src={props.audioUrl} controls className="w-full h-9 accent-[#00f0ff]" />
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <select
+            value={props.modelSize}
+            onChange={(e) => props.onChangeModel(e.target.value as ModelSize)}
+            className="bg-[#020814] border border-[#00f0ff]/35 px-2.5 py-2 font-hud-mono text-xs text-white focus:outline-none focus:border-[#00f0ff]"
+          >
+            <option value="tiny">tiny (Fastest)</option>
+            <option value="base">base (Default)</option>
+            <option value="small">small (Best Accuracy)</option>
+          </select>
+          <select
+            value={props.language}
+            onChange={(e) => props.onChangeLanguage(e.target.value as LanguageCode)}
+            className="bg-[#020814] border border-[#00f0ff]/35 px-2.5 py-2 font-hud-mono text-xs text-white focus:outline-none focus:border-[#00f0ff]"
+          >
+            <option value="auto">Auto-Detect</option>
+            <option value="en">English</option>
+            <option value="bn">Bengali</option>
+            <option value="hi">Hindi</option>
+          </select>
+          <label className="flex items-center gap-2 px-2.5 py-2 bg-[#020814] border border-[#00f0ff]/35 font-hud-mono text-xs text-white cursor-pointer">
+            <input
+              type="checkbox"
+              checked={props.includeTimestamps}
+              onChange={(e) => props.onChangeTimestamps(e.target.checked)}
+              className="accent-[#00f0ff]"
+            />
+            <span>Include Timestamps</span>
+          </label>
+        </div>
+
+        <button
+          type="button"
+          onClick={props.onTranscribe}
+          disabled={!props.audioFile || busy || props.recording}
+          className="hud-btn-cut relative overflow-hidden w-full py-2.5 px-4 bg-gradient-to-r from-[#008ea8] via-[#00f0ff] to-[#008ea8] text-[#021020] font-display text-xs font-extrabold tracking-[0.14em] uppercase disabled:opacity-60"
+        >
+          {busy && (
+            <span
+              aria-hidden="true"
+              className="absolute inset-0 bg-white/30 origin-left transition-transform duration-150"
+              style={{ transform: `scaleX(${props.decodeProgress / 100})` }}
+            />
           )}
+          <span className="relative tabular-nums">
+            {busy ? `DECODING ${props.decodeProgress}%` : "INITIALIZE TRANSCRIPTION"}
+          </span>
+        </button>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <select
-              value={props.modelSize}
-              onChange={(e) => props.onChangeModel(e.target.value as ModelSize)}
-              className="bg-[#020814] border border-[#00f0ff]/35 px-2.5 py-2 font-hud-mono text-xs text-white focus:outline-none focus:border-[#00f0ff]"
-            >
-              <option value="tiny">tiny (Fastest)</option>
-              <option value="base">base (Default)</option>
-              <option value="small">small (Best Accuracy)</option>
-            </select>
-            <select
-              value={props.language}
-              onChange={(e) => props.onChangeLanguage(e.target.value as LanguageCode)}
-              className="bg-[#020814] border border-[#00f0ff]/35 px-2.5 py-2 font-hud-mono text-xs text-white focus:outline-none focus:border-[#00f0ff]"
-            >
-              <option value="auto">Auto-Detect</option>
-              <option value="en">English</option>
-              <option value="bn">Bengali</option>
-              <option value="hi">Hindi</option>
-            </select>
-            <label className="flex items-center gap-2 px-2.5 py-2 bg-[#020814] border border-[#00f0ff]/35 font-hud-mono text-xs text-white cursor-pointer">
-              <input
-                type="checkbox"
-                checked={props.includeTimestamps}
-                onChange={(e) => props.onChangeTimestamps(e.target.checked)}
-                className="accent-[#00f0ff]"
-              />
-              <span>Include Timestamps</span>
-            </label>
+        {props.errorMsg && (
+          <div className="border border-red-400/60 bg-red-950/45 px-3 py-2 font-hud-mono text-xs text-red-200">
+            {props.errorMsg}
           </div>
+        )}
 
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-hud-mono text-[11px] text-[#7ab6cc]">
+            <span>Transcript Terminal</span>
+            <span>
+              {wordCount.toLocaleString()} words · {props.transcript.length.toLocaleString()} /{" "}
+              {MAX_TEXT_CHARS.toLocaleString()} chars
+            </span>
+          </div>
+          <textarea
+            value={props.transcript}
+            onChange={(e) => props.onChangeTranscript(e.target.value)}
+            maxLength={MAX_TEXT_CHARS}
+            placeholder="Transcribed text appears here..."
+            className="w-full min-h-[210px] bg-[#020814] border border-[#00f0ff]/35 p-3 font-hud-mono text-xs leading-relaxed text-[#e6f9ff] focus:outline-none focus:border-[#00f0ff] resize-y"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
-            onClick={props.onTranscribe}
-            disabled={!props.audioFile || busy || props.recording}
-            className="hud-btn-cut relative overflow-hidden w-full py-2.5 px-4 bg-gradient-to-r from-[#008ea8] via-[#00f0ff] to-[#008ea8] text-[#021020] font-display text-xs font-extrabold tracking-[0.14em] uppercase disabled:opacity-60"
+            onClick={props.onCopyTranscript}
+            disabled={!props.transcript.trim()}
+            className="hud-btn-cut px-3.5 py-2 border border-[#00f0ff]/45 bg-[#00f0ff]/10 text-[#00f0ff] font-display text-[10.5px] font-bold uppercase flex items-center gap-1.5 disabled:opacity-40"
           >
-            {busy && (
-              <span
-                aria-hidden="true"
-                className="absolute inset-0 bg-white/30 origin-left transition-transform duration-150"
-                style={{ transform: `scaleX(${props.decodeProgress / 100})` }}
-              />
-            )}
-            <span className="relative tabular-nums">
-              {busy ? `DECODING ${props.decodeProgress}%` : "INITIALIZE TRANSCRIPTION"}
-            </span>
+            {props.copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{props.copied ? "Copied" : "Copy Text"}</span>
           </button>
-
-          {props.errorMsg && (
-            <div className="border border-red-400/60 bg-red-950/45 px-3 py-2 font-hud-mono text-xs text-red-200">
-              {props.errorMsg}
-            </div>
-          )}
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between font-hud-mono text-[11px] text-[#7ab6cc]">
-              <span>Transcript Terminal</span>
-              <span>{wordCount.toLocaleString()} words</span>
-            </div>
-            <textarea
-              value={props.transcript}
-              onChange={(e) => props.onChangeTranscript(e.target.value)}
-              placeholder="Transcribed text appears here..."
-              className="w-full min-h-[210px] bg-[#020814] border border-[#00f0ff]/35 p-3 font-hud-mono text-xs leading-relaxed text-[#e6f9ff] focus:outline-none focus:border-[#00f0ff] resize-y"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={props.onCopyTranscript}
-              disabled={!props.transcript.trim()}
-              className="hud-btn-cut px-3.5 py-2 border border-[#00f0ff]/45 bg-[#00f0ff]/10 text-[#00f0ff] font-display text-[10.5px] font-bold uppercase flex items-center gap-1.5 disabled:opacity-40"
-            >
-              {props.copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{props.copied ? "Copied" : "Copy Text"}</span>
-            </button>
-            <button
-              type="button"
-              onClick={props.onExportTxt}
-              disabled={!props.transcript.trim()}
-              className="hud-btn-cut px-3.5 py-2 border border-[#00f0ff]/35 bg-[#020814] text-white font-display text-[10.5px] font-bold uppercase flex items-center gap-1.5 disabled:opacity-40"
-            >
-              <FileText className="w-3.5 h-3.5" />
-              <span>.TXT</span>
-            </button>
-            <button
-              type="button"
-              onClick={props.onExportDocx}
-              disabled={!props.transcript.trim() || props.exportingDocx}
-              className="hud-btn-cut px-4 py-2 bg-[#00e8ff] text-[#021020] font-display text-[10.5px] font-extrabold uppercase flex items-center gap-1.5 disabled:opacity-40"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>{props.exportingDocx ? "Building..." : "Download .DOCX"}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={props.onExportTxt}
+            disabled={!props.transcript.trim()}
+            className="hud-btn-cut px-3.5 py-2 border border-[#00f0ff]/35 bg-[#020814] text-white font-display text-[10.5px] font-bold uppercase flex items-center gap-1.5 disabled:opacity-40"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>.TXT</span>
+          </button>
+          <button
+            type="button"
+            onClick={props.onExportDocx}
+            disabled={!props.transcript.trim() || props.exportingDocx}
+            className="hud-btn-cut px-4 py-2 bg-[#00e8ff] text-[#021020] font-display text-[10.5px] font-extrabold uppercase flex items-center gap-1.5 disabled:opacity-40"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{props.exportingDocx ? "Building..." : "Download .DOCX"}</span>
+          </button>
         </div>
-      </ModalShell>
-    );
-  }
+      </div>
+    </ModalShell>
+  );
+}
+
+interface TtsStudioModalProps {
+  transcript: string;
+  ttsText: string;
+  ttsFile: File | null;
+  ttsCharCount: number;
+  ttsIsLargePreview: boolean;
+  ttsReadingFile: boolean;
+  ttsVoice: string;
+  ttsLanguage: string;
+  ttsStyle: string;
+  ttsGenerating: boolean;
+  ttsProgress: string | null;
+  ttsAudioUrl: string | null;
+  ttsError: string | null;
+  onClose: () => void;
+  onChangeTtsText: (val: string) => void;
+  onTriggerTtsUpload: () => void;
+  onDropTtsFile: (file: File) => void;
+  onClearTtsFile: () => void;
+  onChangeTtsVoice: (val: string) => void;
+  onChangeTtsLanguage: (val: string) => void;
+  onChangeTtsStyle: (val: string) => void;
+  onUseTranscriptForTts: () => void;
+  onGenerateTts: () => void;
+  onCancelTts: () => void;
+  onDownloadTtsWav: () => void;
+  onClearTts: () => void;
+}
+
+function TtsStudioModal(props: TtsStudioModalProps) {
+  const [dragOver, setDragOver] = useState(false);
+  const canGenerate =
+    (Boolean(props.ttsText.trim()) || Boolean(props.ttsFile && props.ttsIsLargePreview)) &&
+    !props.ttsReadingFile;
 
   return (
     <ModalShell
@@ -1558,9 +1942,67 @@ export function CommandModals(props: CommandModalsProps) {
       wide
     >
       <div className="space-y-3">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            const file = e.dataTransfer.files?.[0];
+            if (file) props.onDropTtsFile(file);
+          }}
+          className={`flex flex-wrap items-center justify-between gap-2 border p-3 transition-colors ${
+            dragOver
+              ? "border-[#00f0ff] bg-[#00f0ff]/12"
+              : "border-[#00f0ff]/25 border-dashed bg-[#020814]/80"
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <FileText className="w-4 h-4 text-[#00f0ff] shrink-0" />
+            <div className="min-w-0">
+              <div className="font-hud-mono text-xs text-white truncate">
+                {props.ttsReadingFile
+                  ? "Scanning uploaded text file..."
+                  : props.ttsFile
+                  ? props.ttsFile.name
+                  : "Drop a text file here or click Upload Text File"}
+              </div>
+              <div className="font-hud-mono text-[10px] text-[#7ab6cc]">
+                {props.ttsFile
+                  ? `${formatBytes(props.ttsFile.size)} · ${props.ttsCharCount.toLocaleString()} chars`
+                  : `${ALLOWED_TEXT_EXTS.map((e) => `.${e}`).join(" ")} · Max 50,000,000 chars or 5 GB`}
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={props.onTriggerTtsUpload}
+              disabled={props.ttsReadingFile || props.ttsGenerating}
+              className="px-2.5 py-1 border border-[#00f0ff]/45 bg-[#00f0ff]/12 text-[#8ef7ff] font-hud-mono text-[11px] flex items-center gap-1 hover:bg-[#00f0ff]/22 disabled:opacity-40"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Upload Text File</span>
+            </button>
+            {props.ttsFile && (
+              <button
+                type="button"
+                onClick={props.onClearTtsFile}
+                className="px-2 py-1 border border-[#00f0ff]/25 text-[#7ab6cc] hover:text-white font-hud-mono text-[11px]"
+              >
+                Clear File
+              </button>
+            )}
+          </div>
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-hud-mono text-xs text-[#7ab6cc]">
-            {props.ttsText.length.toLocaleString()} / 5,000 characters
+            {props.ttsCharCount.toLocaleString()} / {MAX_TEXT_CHARS.toLocaleString()} characters · 5
+            GB max
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -1583,11 +2025,18 @@ export function CommandModals(props: CommandModalsProps) {
           </div>
         </div>
 
+        {props.ttsIsLargePreview && props.ttsFile && (
+          <div className="border border-amber-400/45 bg-amber-950/35 px-3 py-1.5 font-hud-mono text-[11px] text-amber-100">
+            Showing first {TEXTAREA_DISPLAY_CAP.toLocaleString()} characters for responsiveness. All{" "}
+            {props.ttsCharCount.toLocaleString()} characters from{" "}
+            <span className="font-bold">{props.ttsFile.name}</span> will be synthesized in chunks.
+          </div>
+        )}
+
         <textarea
           value={props.ttsText}
-          onChange={(e) => props.onChangeTtsText(e.target.value.slice(0, 5000))}
-          maxLength={5000}
-          placeholder="Type or paste the text you want to synthesize into downloadable WAV speech..."
+          onChange={(e) => props.onChangeTtsText(e.target.value)}
+          placeholder="Type, paste, or upload a text file (.txt, .docx, .md, .csv, .srt, .vtt, .json, .log) to synthesize into downloadable WAV speech..."
           className="w-full min-h-[180px] bg-[#020814] border border-[#00f0ff]/35 p-3 font-hud-mono text-xs leading-relaxed text-[#e6f9ff] focus:outline-none focus:border-[#00f0ff] resize-y"
         />
 
@@ -1627,14 +2076,27 @@ export function CommandModals(props: CommandModalsProps) {
           </select>
         </div>
 
-        <button
-          type="button"
-          onClick={props.onGenerateTts}
-          disabled={!props.ttsText.trim() || props.ttsGenerating}
-          className="hud-btn-cut w-full py-2.5 px-4 bg-gradient-to-r from-[#008ea8] via-[#00f0ff] to-[#008ea8] text-[#021020] font-display text-xs font-extrabold tracking-[0.14em] uppercase disabled:opacity-50"
-        >
-          {props.ttsGenerating ? "GENERATING AUDIO..." : "GENERATE AUDIO"}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={props.onGenerateTts}
+            disabled={!canGenerate || props.ttsGenerating}
+            className="hud-btn-cut flex-1 py-2.5 px-4 bg-gradient-to-r from-[#008ea8] via-[#00f0ff] to-[#008ea8] text-[#021020] font-display text-xs font-extrabold tracking-[0.14em] uppercase disabled:opacity-50"
+          >
+            {props.ttsGenerating
+              ? props.ttsProgress || "GENERATING AUDIO..."
+              : "GENERATE AUDIO"}
+          </button>
+          {props.ttsGenerating && (
+            <button
+              type="button"
+              onClick={props.onCancelTts}
+              className="hud-btn-cut px-4 py-2.5 border border-red-400/70 bg-red-950/60 text-red-100 font-display text-xs font-bold tracking-[0.1em] uppercase hover:bg-red-900/70"
+            >
+              Cancel
+            </button>
+          )}
+        </div>
 
         {props.ttsError && (
           <div className="border border-red-400/60 bg-red-950/45 px-3 py-2 font-hud-mono text-xs text-red-200">

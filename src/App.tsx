@@ -48,13 +48,63 @@ import {
   readJsonResponse,
   SessionAuthError,
 } from "./lib/http";
+import {
+  clearGoogleAccessToken,
+  getGoogleAuthErrorInfo,
+  googleSignIn,
+  googleSignOut,
+  initGoogleAuth,
+} from "./lib/googleAuth";
+import {
+  type CalendarEventInput,
+  createCalendarEvent,
+  createTask,
+  createTaskList,
+  deleteCalendarEvent,
+  deleteTask,
+  formatEventDateLabel,
+  formatEventTimeShort,
+  getEventEndMs,
+  GoogleAuthExpiredError,
+  type GoogleCalendarEvent,
+  type GoogleTask,
+  type GoogleTaskList,
+  listTaskLists,
+  listTasks,
+  syncAllCalendarEvents,
+  type TaskInput,
+  updateCalendarEvent,
+  updateTask,
+} from "./lib/googleWorkspace";
+import {
+  ALLOWED_AUDIO_EXTS,
+  ALLOWED_TEXT_EXTS,
+  AUDIO_ACCEPT_ATTR,
+  formatBytes,
+  getFileExt,
+  inspectTextFile,
+  iterTextFileChunks,
+  MAX_FILE_BYTES,
+  MAX_TEXT_CHARS,
+  normalizeTextSourceFile,
+  splitTextIntoChunks,
+  TEXT_ACCEPT_ATTR,
+  TTS_CHUNK_CHARS,
+} from "./lib/mediaLimits";
 import { buildPythonKitZipBlob } from "./lib/pythonKitBundle";
+import { concatWavBlobs } from "./lib/wavUtils";
+import {
+  loadVoiceState,
+  parseVoiceCommand,
+  saveVoiceState,
+} from "./lib/voiceCommands";
 import type {
   AlertItem,
   ApprovalItem,
   CommandSettings,
   ConfirmRequest,
   CoreStage,
+  CustomVoiceRule,
   DeviceItem,
   HudStatus,
   LanguageCode,
@@ -70,12 +120,13 @@ import type {
   TaskItem,
   TranscriptRecord,
   UndoEntry,
+  VoiceCommandLang,
+  VoiceCommandLogEntry,
   WeatherState,
 } from "./types";
 
 const APP_VERSION = "v1.0.68";
 const HISTORY_STORAGE_KEY = "audio_core_transcript_history_v1";
-const ALLOWED_EXTS = ["mp3", "wav", "m4a", "ogg", "flac", "mp4", "webm"];
 
 const LANGUAGE_LABELS: Record<LanguageCode, string> = {
   auto: "Auto-Detect",
@@ -85,6 +136,7 @@ const LANGUAGE_LABELS: Record<LanguageCode, string> = {
 };
 
 interface BrowserSpeechRecognitionEvent {
+  resultIndex?: number;
   results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }>;
 }
 
@@ -114,12 +166,6 @@ interface PerformanceWithMemory extends Performance {
     usedJSHeapSize: number;
     jsHeapSizeLimit: number;
   };
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function formatDuration(seconds: number | null): string {
@@ -224,10 +270,16 @@ export default function App() {
 
   // Text-to-Audio state (shared between compact card & full studio modal)
   const [ttsText, setTtsText] = useState("");
+  const [ttsFile, setTtsFile] = useState<File | null>(null);
+  const [ttsCharCount, setTtsCharCount] = useState(0);
+  const [ttsIsLargePreview, setTtsIsLargePreview] = useState(false);
+  const [ttsReadingFile, setTtsReadingFile] = useState(false);
+  const [ttsIsDragOver, setTtsIsDragOver] = useState(false);
   const [ttsVoice, setTtsVoice] = useState("Kore");
   const [ttsLanguage, setTtsLanguage] = useState("en-US");
   const [ttsStyle, setTtsStyle] = useState("");
   const [ttsGenerating, setTtsGenerating] = useState(false);
+  const [ttsProgress, setTtsProgress] = useState<string | null>(null);
   const [ttsAudioUrl, setTtsAudioUrl] = useState<string | null>(null);
   const [ttsError, setTtsError] = useState<string | null>(null);
 
@@ -236,17 +288,66 @@ export default function App() {
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [micStream, setMicStream] = useState<MediaStream | null>(null);
   const [voiceActive, setVoiceActive] = useState(false);
+  const [voiceInterim, setVoiceInterim] = useState("");
+  const [initialVoice] = useState(() => loadVoiceState());
+  const [voiceLang, setVoiceLang] = useState<VoiceCommandLang>(initialVoice.lang);
+  const [voiceLog, setVoiceLog] = useState<VoiceCommandLogEntry[]>(initialVoice.log);
+  const [customVoiceRules, setCustomVoiceRules] = useState<CustomVoiceRule[]>(
+    initialVoice.customRules
+  );
+
+  const speechSupported = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    const win = window as unknown as {
+      SpeechRecognition?: unknown;
+      webkitSpeechRecognition?: unknown;
+    };
+    return Boolean(win.SpeechRecognition || win.webkitSpeechRecognition);
+  }, []);
+
+  useEffect(() => {
+    saveVoiceState({
+      lang: voiceLang,
+      log: voiceLog,
+      customRules: customVoiceRules,
+    });
+  }, [voiceLang, voiceLog, customVoiceRules]);
+
+  // Google Workspace Auth + Calendar & Tasks (real APIs, in-memory token only)
+  const [googleCheckingAuth, setGoogleCheckingAuth] = useState(true);
+  const [googleNeedsAuth, setGoogleNeedsAuth] = useState(true);
+  const [googleToken, setGoogleToken] = useState<string | null>(null);
+  const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
+  const [googleIsSigningIn, setGoogleIsSigningIn] = useState(false);
+  const [googleAuthNotice, setGoogleAuthNotice] = useState<string | null>(null);
+
+  const [googleEvents, setGoogleEvents] = useState<GoogleCalendarEvent[]>([]);
+  const [googleCalendarTitle, setGoogleCalendarTitle] = useState<string | null>(null);
+  const [googleCalendarTimeZone, setGoogleCalendarTimeZone] = useState<string | null>(null);
+  const [googleEventsLastSyncedAt, setGoogleEventsLastSyncedAt] = useState<string | null>(null);
+  const [googleEventsLoading, setGoogleEventsLoading] = useState(false);
+  const [googleEventsError, setGoogleEventsError] = useState<string | null>(null);
+
+  const [googleTaskLists, setGoogleTaskLists] = useState<GoogleTaskList[]>([]);
+  const [googleSelectedListId, setGoogleSelectedListId] = useState("");
+  const [googleTasks, setGoogleTasks] = useState<GoogleTask[]>([]);
+  const [googleTasksLoading, setGoogleTasksLoading] = useState(false);
+  const [googleTasksError, setGoogleTasksError] = useState<string | null>(null);
 
   // History
   const [history, setHistory] = useState<TranscriptRecord[]>(() => loadHistory());
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const ttsFileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const abortRef = useRef<(() => void) | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
   const progressTimerRef = useRef<number | null>(null);
   const scanTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const emergencyStopRef = useRef<() => void>(() => {});
+  const takeControlRef = useRef<() => void>(() => {});
   const mountedAtRef = useRef(Date.now());
 
   const speakIfEnabled = useCallback(
@@ -265,6 +366,146 @@ export default function App() {
     },
     [settings.speakResponses]
   );
+
+  const handleGoogleExpired = useCallback(() => {
+    clearGoogleAccessToken();
+    setGoogleToken(null);
+    setGoogleNeedsAuth(true);
+    setGoogleEvents([]);
+    setGoogleCalendarTitle(null);
+    setGoogleCalendarTimeZone(null);
+    setGoogleEventsLastSyncedAt(null);
+    setGoogleTaskLists([]);
+    setGoogleTasks([]);
+    setGoogleSelectedListId("");
+    setGoogleAuthNotice("Your Google session expired. Please sign in again to sync.");
+  }, []);
+
+  const refreshGoogleEvents = useCallback(
+    async (tokenOverride?: string) => {
+      const tk = tokenOverride || googleToken;
+      if (!tk) return;
+      setGoogleEventsLoading(true);
+      setGoogleEventsError(null);
+      try {
+        const result = await syncAllCalendarEvents(tk);
+        setGoogleEvents(result.events);
+        setGoogleCalendarTitle(result.calendarTitle);
+        setGoogleCalendarTimeZone(result.timeZone);
+        setGoogleEventsLastSyncedAt(result.syncedAt);
+      } catch (err) {
+        if (err instanceof GoogleAuthExpiredError) {
+          handleGoogleExpired();
+        } else {
+          setGoogleEventsError(err instanceof Error ? err.message : "Failed to load Google Calendar.");
+        }
+      } finally {
+        setGoogleEventsLoading(false);
+      }
+    },
+    [googleToken, handleGoogleExpired]
+  );
+
+  // Auto-sync all Google Calendar info whenever the Open Calendar modal is opened while connected
+  useEffect(() => {
+    if (activeModal === "calendar" && googleToken && !googleNeedsAuth) {
+      void refreshGoogleEvents(googleToken);
+    }
+  }, [activeModal, googleToken, googleNeedsAuth, refreshGoogleEvents]);
+
+  const refreshGoogleTasks = useCallback(
+    async (tokenOverride?: string, listIdOverride?: string) => {
+      const tk = tokenOverride || googleToken;
+      if (!tk) return;
+      setGoogleTasksLoading(true);
+      setGoogleTasksError(null);
+      try {
+        let lists = googleTaskLists;
+        if (tokenOverride || lists.length === 0) {
+          lists = await listTaskLists(tk);
+          setGoogleTaskLists(lists);
+        }
+        const targetId = listIdOverride || googleSelectedListId || lists[0]?.id || "";
+        if (!targetId) {
+          setGoogleSelectedListId("");
+          setGoogleTasks([]);
+          return;
+        }
+        setGoogleSelectedListId(targetId);
+        const items = await listTasks(tk, targetId);
+        setGoogleTasks(items);
+      } catch (err) {
+        if (err instanceof GoogleAuthExpiredError) {
+          handleGoogleExpired();
+        } else {
+          setGoogleTasksError(err instanceof Error ? err.message : "Failed to load Google Tasks.");
+        }
+      } finally {
+        setGoogleTasksLoading(false);
+      }
+    },
+    [googleToken, googleTaskLists, googleSelectedListId, handleGoogleExpired]
+  );
+
+  useEffect(() => {
+    const unsub = initGoogleAuth(
+      (signedInUser, accessToken) => {
+        setGoogleUserEmail(signedInUser.email || signedInUser.displayName || null);
+        setGoogleToken(accessToken);
+        setGoogleNeedsAuth(false);
+        setGoogleCheckingAuth(false);
+      },
+      () => {
+        setGoogleUserEmail(null);
+        setGoogleToken(null);
+        setGoogleNeedsAuth(true);
+        setGoogleCheckingAuth(false);
+      }
+    );
+    return unsub;
+  }, []);
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setGoogleIsSigningIn(true);
+    setGoogleAuthNotice(null);
+    try {
+      const res = await googleSignIn();
+      if (!res) return;
+      setGoogleUserEmail(res.user.email || res.user.displayName || null);
+      setGoogleToken(res.accessToken);
+      setGoogleNeedsAuth(false);
+      setGoogleCheckingAuth(false);
+      void refreshGoogleEvents(res.accessToken);
+      void refreshGoogleTasks(res.accessToken);
+    } catch (err) {
+      const info = getGoogleAuthErrorInfo(err);
+      if (!info.cancelled) {
+        console.error("Google sign-in failed:", err);
+      }
+      setGoogleAuthNotice(info.message);
+    } finally {
+      setGoogleIsSigningIn(false);
+    }
+  }, [refreshGoogleEvents, refreshGoogleTasks]);
+
+  const handleGoogleSignOut = useCallback(async () => {
+    try {
+      await googleSignOut();
+    } finally {
+      setGoogleUserEmail(null);
+      setGoogleToken(null);
+      setGoogleNeedsAuth(true);
+      setGoogleEvents([]);
+      setGoogleCalendarTitle(null);
+      setGoogleCalendarTimeZone(null);
+      setGoogleEventsLastSyncedAt(null);
+      setGoogleTaskLists([]);
+      setGoogleTasks([]);
+      setGoogleSelectedListId("");
+      setGoogleEventsError(null);
+      setGoogleTasksError(null);
+    }
+  }, []);
 
   const showNotice = useCallback(
     (msg: string, speak = false) => {
@@ -544,12 +785,12 @@ export default function App() {
     showNotice(`Auto-approved ${pending.length} pending request(s).`, true);
   }, [settings.autoApprove, approvals, showNotice]);
 
-  // Audio file loader
+  // Audio file loader (supports up to 5 GB)
   const applyAudioFile = (file: File | null) => {
     setErrorMsg(null);
-    if (audioUrl) URL.revokeObjectURL(audioUrl);
 
     if (!file) {
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
       setAudioFile(null);
       setAudioUrl(null);
       setAudioDuration(null);
@@ -561,22 +802,21 @@ export default function App() {
       return;
     }
 
-    const ext = file.name.split(".").pop()?.toLowerCase() || "";
-    if (!ALLOWED_EXTS.includes(ext)) {
+    const ext = getFileExt(file.name);
+    if (!(ALLOWED_AUDIO_EXTS as readonly string[]).includes(ext)) {
       setErrorMsg(
-        `Unsupported format (.${ext || "unknown"}). Allowed: ${ALLOWED_EXTS.map((e) => `.${e}`).join(", ")}.`
+        `Unsupported format (.${ext || "unknown"}). Allowed: ${ALLOWED_AUDIO_EXTS.map((e) => `.${e}`).join(", ")}.`
       );
       return;
     }
 
-    if (file.size > 25 * 1024 * 1024) {
-      setErrorMsg(
-        "File exceeds 25 MB browser preview limit. Download PYTHON .ZIP for files up to 100 MB offline."
-      );
+    if (file.size > MAX_FILE_BYTES) {
+      setErrorMsg(`File exceeds the 5 GB limit (${formatBytes(file.size)} selected).`);
       return;
     }
 
     const nextUrl = URL.createObjectURL(file);
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
     setAudioFile(file);
     setAudioUrl(nextUrl);
     setAudioDuration(null);
@@ -585,14 +825,21 @@ export default function App() {
     setDecodeProgress(0);
     setStatus("ready");
 
-    const probe = new Audio(nextUrl);
+    const probe = new Audio();
+    probe.preload = "metadata";
     probe.addEventListener("loadedmetadata", () => {
       if (Number.isFinite(probe.duration)) setAudioDuration(probe.duration);
     });
+    probe.addEventListener("error", () => {
+      setAudioDuration(null);
+    });
+    probe.src = nextUrl;
   };
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
-    applyAudioFile(e.target.files?.[0] || null);
+    const file = e.target.files?.[0] || null;
+    e.target.value = "";
+    if (file) applyAudioFile(file);
   };
 
   const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
@@ -607,6 +854,109 @@ export default function App() {
     setIsDragOver(false);
     const file = e.dataTransfer.files?.[0] || null;
     if (file) applyAudioFile(file);
+  };
+
+  // Text-to-Audio file loader (supports up to 50,000,000 chars or 5 GB via streaming slices)
+  const applyTtsFile = async (file: File | null) => {
+    setTtsError(null);
+    if (!file) {
+      setTtsFile(null);
+      setTtsIsLargePreview(false);
+      setTtsCharCount(ttsText.length);
+      return;
+    }
+
+    const ext = getFileExt(file.name);
+    if (!(ALLOWED_TEXT_EXTS as readonly string[]).includes(ext)) {
+      setTtsError(
+        `Unsupported text format (.${ext || "unknown"}). Allowed: ${ALLOWED_TEXT_EXTS.map((e) => `.${e}`).join(", ")}.`
+      );
+      return;
+    }
+
+    if (file.size > MAX_FILE_BYTES) {
+      setTtsError(`Text file exceeds the 5 GB limit (${formatBytes(file.size)} selected).`);
+      return;
+    }
+
+    setTtsReadingFile(true);
+    setTtsProgress(ext === "docx" ? "Extracting .docx..." : "Reading file...");
+    try {
+      const readableFile = await normalizeTextSourceFile(file);
+      const info = await inspectTextFile(readableFile);
+      if (info.exceedsCharLimit) {
+        setTtsError(
+          `File exceeds the ${MAX_TEXT_CHARS.toLocaleString()}-character limit.`
+        );
+        return;
+      }
+
+      setTtsFile(readableFile);
+      setTtsText(info.previewText);
+      setTtsCharCount(info.charCount);
+      setTtsIsLargePreview(info.isLargePreview);
+      showNotice(
+        `Loaded ${file.name} (${formatBytes(file.size)} · ${info.charCount.toLocaleString()} chars).`,
+        true
+      );
+    } catch (err) {
+      setTtsError(
+        err instanceof Error ? err.message : "Could not read the uploaded text file."
+      );
+    } finally {
+      setTtsReadingFile(false);
+      setTtsProgress(null);
+    }
+  };
+
+  const handleTtsFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = "";
+    if (file) void applyTtsFile(file);
+  };
+
+  const handleTtsDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setTtsIsDragOver(true);
+  };
+
+  const handleTtsDragLeave = () => setTtsIsDragOver(false);
+
+  const handleTtsDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setTtsIsDragOver(false);
+    const file = e.dataTransfer.files?.[0] || null;
+    if (file) void applyTtsFile(file);
+  };
+
+  const handleChangeTtsText = (nextValue: string) => {
+    const capped =
+      nextValue.length > MAX_TEXT_CHARS ? nextValue.slice(0, MAX_TEXT_CHARS) : nextValue;
+    if (ttsFile && !ttsIsLargePreview) {
+      setTtsFile(null);
+    }
+    if (ttsIsLargePreview) {
+      setTtsIsLargePreview(false);
+      setTtsFile(null);
+    }
+    setTtsText(capped);
+    setTtsCharCount(capped.length);
+  };
+
+  const handleClearTtsFile = () => {
+    if (ttsFileInputRef.current) ttsFileInputRef.current.value = "";
+    setTtsFile(null);
+    setTtsIsLargePreview(false);
+    setTtsText("");
+    setTtsCharCount(0);
+    setTtsError(null);
+    showNotice("Uploaded text file cleared.");
+  };
+
+  const handleChangeTranscript = (nextValue: string) => {
+    setTranscript(
+      nextValue.length > MAX_TEXT_CHARS ? nextValue.slice(0, MAX_TEXT_CHARS) : nextValue
+    );
   };
 
   // Live microphone recording
@@ -895,51 +1245,127 @@ export default function App() {
     }
   };
 
-  // Text-to-Audio synthesis
+  // Text-to-Audio synthesis (chunked streaming for up to 50,000,000 chars or 5 GB)
   const handleGenerateTts = async () => {
+    const useStreamingFile = Boolean(ttsFile && ttsIsLargePreview);
     const cleanText = ttsText.trim();
-    if (!cleanText || ttsGenerating || status === "stopped") return;
+    if ((!useStreamingFile && !cleanText) || ttsGenerating || ttsReadingFile || status === "stopped") {
+      return;
+    }
+
+    if (ttsCharCount > MAX_TEXT_CHARS) {
+      setTtsError(`Text exceeds the ${MAX_TEXT_CHARS.toLocaleString()}-character limit.`);
+      return;
+    }
+
     setTtsError(null);
     setTtsGenerating(true);
+    setTtsProgress("Preparing...");
+
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
 
     try {
-      const res = await apiFetch("/api/text-to-audio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: cleanText,
-          voice: ttsVoice,
-          language: ttsLanguage,
-          style: ttsStyle,
-        }),
-      });
+      const wavBlobs: Blob[] = [];
+      const totalChars = Math.max(1, useStreamingFile ? ttsCharCount : cleanText.length);
+      const estimatedTotalChunks = Math.max(1, Math.ceil(totalChars / TTS_CHUNK_CHARS));
 
-      if (!res.ok || !isBinaryResponse(res, "audio")) {
-        const data = await readJsonResponse<{ error?: string }>(
-          res,
-          "Could not generate audio."
-        );
-        throw new Error(data.error || "Could not generate audio.");
+      const synthesizeChunk = async (chunkText: string, label: string) => {
+        if (controller.signal.aborted) {
+          const abortErr = new Error("Text-to-Audio generation cancelled.");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+        setTtsProgress(label);
+
+        const res = await apiFetch("/api/text-to-audio", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text: chunkText,
+            voice: ttsVoice,
+            language: ttsLanguage,
+            style: ttsStyle,
+          }),
+        });
+
+        if (!res.ok || !isBinaryResponse(res, "audio")) {
+          const data = await readJsonResponse<{ error?: string }>(
+            res,
+            "Could not generate audio."
+          );
+          throw new Error(data.error || "Could not generate audio.");
+        }
+
+        const chunkBlob = await res.blob();
+        wavBlobs.push(chunkBlob);
+      };
+
+      if (useStreamingFile && ttsFile) {
+        let chunkIndex = 0;
+        for await (const { text: chunkText, charsProcessed } of iterTextFileChunks(
+          ttsFile,
+          TTS_CHUNK_CHARS,
+          MAX_TEXT_CHARS
+        )) {
+          chunkIndex++;
+          const pct = Math.min(99, Math.round((charsProcessed / totalChars) * 100));
+          await synthesizeChunk(
+            chunkText,
+            `Chunk ${chunkIndex} / ~${estimatedTotalChunks} (${pct}%)`
+          );
+        }
+      } else {
+        const chunks = splitTextIntoChunks(cleanText, TTS_CHUNK_CHARS);
+        for (let i = 0; i < chunks.length; i++) {
+          const pct = Math.round(((i + 1) / chunks.length) * 100);
+          await synthesizeChunk(
+            chunks[i],
+            chunks.length === 1 ? "Generating..." : `Chunk ${i + 1} / ${chunks.length} (${pct}%)`
+          );
+        }
       }
 
-      const blob = await res.blob();
-      const nextUrl = URL.createObjectURL(blob);
+      if (wavBlobs.length === 0) {
+        throw new Error("No readable text was found to convert into speech.");
+      }
+
+      setTtsProgress(wavBlobs.length > 1 ? "Merging audio..." : "Finalizing...");
+      const finalBlob = await concatWavBlobs(wavBlobs);
+      const nextUrl = URL.createObjectURL(finalBlob);
       if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
       setTtsAudioUrl(nextUrl);
-      showNotice("Speech WAV generated.", true);
+      showNotice(
+        wavBlobs.length > 1
+          ? `Speech WAV generated (${wavBlobs.length} chunks stitched).`
+          : "Speech WAV generated.",
+        true
+      );
     } catch (err) {
-      if (err instanceof SessionAuthError) setApiMode("auth");
-      setTtsError(err instanceof Error ? err.message : "Text-to-audio failed.");
+      if ((err as Error).name === "AbortError") {
+        showNotice("Text-to-Audio generation cancelled.");
+      } else {
+        if (err instanceof SessionAuthError) setApiMode("auth");
+        setTtsError(err instanceof Error ? err.message : "Text-to-audio failed.");
+      }
     } finally {
+      ttsAbortRef.current = null;
       setTtsGenerating(false);
+      setTtsProgress(null);
     }
+  };
+
+  const handleCancelTts = () => {
+    ttsAbortRef.current?.abort();
   };
 
   const handleDownloadTtsWav = () => {
     if (!ttsAudioUrl) return;
     const a = document.createElement("a");
     a.href = ttsAudioUrl;
-    a.download = `audio_core_${ttsVoice.toLowerCase()}_${ttsLanguage}.wav`;
+    const baseStem = ttsFile ? ttsFile.name.replace(/\.[^.]+$/, "") : "audio_core";
+    a.download = `${baseStem}_${ttsVoice.toLowerCase()}_${ttsLanguage}.wav`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -947,58 +1373,236 @@ export default function App() {
   };
 
   const handleClearTts = () => {
+    ttsAbortRef.current?.abort();
     if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
+    if (ttsFileInputRef.current) ttsFileInputRef.current.value = "";
     setTtsAudioUrl(null);
     setTtsText("");
+    setTtsFile(null);
+    setTtsCharCount(0);
+    setTtsIsLargePreview(false);
+    setTtsProgress(null);
     setTtsError(null);
     showNotice("Text-to-Audio cleared.");
   };
 
-  // Voice Command handler (SpeechRecognition when available, falls back to mic recorder)
+  // Voice Command handler (SpeechRecognition when available, plus typed/preset commands)
   const handleVoiceCommandText = useCallback(
-    (rawSpoken: string) => {
-      const cmd = rawSpoken.toLowerCase().trim();
-      if (!cmd) return;
-      if (cmd.includes("calendar") || cmd.includes("schedule")) {
-        setActiveModal("calendar");
-        showNotice(`Voice command: "${rawSpoken}" — Opening calendar.`, true);
-      } else if (cmd.includes("scan")) {
-        handleSystemScan();
-      } else if (cmd.includes("alert")) {
-        setActiveModal("alerts");
-        showNotice("Opening alerts.", true);
-      } else if (cmd.includes("connect") || cmd.includes("device") || cmd.includes("app")) {
-        setActiveModal("devices");
-        showNotice("Opening connected apps.", true);
-      } else if (cmd.includes("task")) {
-        setActiveModal("tasks");
-        showNotice("Opening active tasks.", true);
-      } else if (cmd.includes("text to audio") || cmd.includes("voice studio")) {
-        setActiveModal("tts");
-        showNotice("Opening Text-to-Audio studio.", true);
-      } else if (cmd.includes("transcript") || cmd.includes("audio to text")) {
-        setActiveModal("stt");
-        showNotice("Opening Audio-to-Text studio.", true);
-      } else if (cmd.includes("python")) {
-        setActiveTab("python");
-        showNotice("Opening Python Kit.", true);
-      } else if (cmd.includes("theme") || cmd.includes("look") || cmd.includes("color")) {
-        setActiveModal("look");
-        showNotice("Opening appearance settings.", true);
-      } else if (cmd.includes("memory") || cmd.includes("remember")) {
-        setActiveModal("memory");
-        showNotice("Opening memory manager.", true);
-      } else if (cmd.includes("undo")) {
-        handleUndoLast();
-      } else if (cmd.includes("stop") || cmd.includes("halt")) {
-        setStatus("stopped");
-        showNotice("Emergency stop activated.", true);
-      } else {
-        setTtsText(rawSpoken);
-        showNotice(`Heard: "${rawSpoken}" (sent to Text-to-Audio).`, true);
+    (rawSpoken: string, source: "mic" | "text" | "preset" = "mic") => {
+      const cleaned = rawSpoken.trim();
+      if (!cleaned) return;
+
+      const parsed = parseVoiceCommand(cleaned, customVoiceRules);
+      let logStatus: VoiceCommandLogEntry["status"] = "ok";
+
+      const recordLog = (matchedLabel: string, st: VoiceCommandLogEntry["status"]) => {
+        const entry: VoiceCommandLogEntry = {
+          id: `vlog_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          rawText: cleaned,
+          matchedLabel,
+          actionId: parsed.actionId,
+          source,
+          status: st,
+          createdAt: new Date().toISOString(),
+        };
+        setVoiceLog((prev) => [entry, ...prev].slice(0, 40));
+      };
+
+      switch (parsed.actionId) {
+        case "open_calendar":
+          setActiveModal("calendar");
+          showNotice(`Voice: "${cleaned}" — Opening calendar.`, true);
+          break;
+        case "system_scan":
+          handleSystemScan();
+          break;
+        case "open_alerts":
+          setActiveModal("alerts");
+          showNotice("Opening alerts.", true);
+          break;
+        case "open_devices":
+          setActiveModal("devices");
+          showNotice("Opening connected apps.", true);
+          break;
+        case "open_tasks":
+          setActiveModal("tasks");
+          showNotice("Opening active tasks.", true);
+          break;
+        case "open_stt":
+          setActiveModal("stt");
+          showNotice("Opening Audio-to-Text studio.", true);
+          break;
+        case "open_tts":
+          setActiveModal("tts");
+          showNotice("Opening Text-to-Audio studio.", true);
+          break;
+        case "open_python":
+          setActiveModal(null);
+          setActiveTab("python");
+          showNotice("Opening Python Kit.", true);
+          break;
+        case "open_guide":
+          setActiveModal(null);
+          setActiveTab("guide");
+          showNotice("Opening Install Guide.", true);
+          break;
+        case "open_history":
+          setActiveModal(null);
+          setActiveTab("history");
+          showNotice("Opening Transcript History.", true);
+          break;
+        case "open_look":
+          setActiveModal("look");
+          showNotice("Opening appearance settings.", true);
+          break;
+        case "open_memory":
+          setActiveModal("memory");
+          showNotice("Opening memory manager.", true);
+          break;
+        case "open_plugins":
+          setActiveModal("plugins");
+          showNotice("Opening Mark LVIII plugins.", true);
+          break;
+        case "open_setup":
+          setActiveModal("setup");
+          showNotice("Opening system setup.", true);
+          break;
+        case "open_controls":
+          setActiveModal("controls");
+          showNotice("Opening HUD controls.", true);
+          break;
+        case "open_screen":
+          setActiveModal("screen");
+          showNotice("Opening screen panel.", true);
+          break;
+        case "open_voice":
+          setActiveModal("voice");
+          showNotice("Voice Command Module open.", true);
+          break;
+        case "undo":
+          handleUndoLast();
+          break;
+        case "emergency_stop":
+          emergencyStopRef.current();
+          break;
+        case "take_control":
+          takeControlRef.current();
+          break;
+        case "toggle_free_hand":
+          setSettings((prev) => {
+            const next = !prev.freeHand;
+            showNotice(next ? "Free Hand mode enabled." : "Free Hand mode disabled.", true);
+            return { ...prev, freeHand: next };
+          });
+          break;
+        case "toggle_speak":
+          setSettings((prev) => {
+            const next = !prev.speakResponses;
+            showNotice(next ? "Voice feedback enabled." : "Voice feedback muted.");
+            return { ...prev, speakResponses: next };
+          });
+          break;
+        case "toggle_auto_approve":
+          setSettings((prev) => {
+            const next = !prev.autoApprove;
+            showNotice(next ? "Auto-approve enabled." : "Auto-approve disabled.", true);
+            return { ...prev, autoApprove: next };
+          });
+          break;
+        case "clear_tts":
+          ttsAbortRef.current?.abort();
+          if (ttsAudioUrl) URL.revokeObjectURL(ttsAudioUrl);
+          if (ttsFileInputRef.current) ttsFileInputRef.current.value = "";
+          setTtsAudioUrl(null);
+          setTtsText("");
+          setTtsFile(null);
+          setTtsCharCount(0);
+          setTtsIsLargePreview(false);
+          setTtsProgress(null);
+          setTtsError(null);
+          showNotice("Text-to-Audio cleared.", true);
+          break;
+        case "set_theme":
+          if (parsed.theme) {
+            const nextTheme = parsed.theme;
+            setLook((prev) => ({ ...prev, theme: nextTheme }));
+            showNotice(`Theme switched to ${nextTheme}.`, true);
+          }
+          break;
+        case "set_weather":
+          if (parsed.argument) {
+            const city = parsed.argument.trim();
+            setSettings((prev) => ({ ...prev, weatherCity: city }));
+            showNotice(`Updating weather for ${city}.`, true);
+          } else {
+            setActiveModal("weather");
+            showNotice("Opening weather settings.", true);
+          }
+          break;
+        case "add_task":
+          if (parsed.argument) {
+            const title = parsed.argument.trim();
+            setTasks((prev) => [
+              { id: `tk_${Date.now()}`, title, due: "Today", progress: 0 },
+              ...prev,
+            ]);
+            showNotice(`Task added: ${title}`, true);
+          }
+          break;
+        case "add_event":
+          if (parsed.argument) {
+            const evTime = parsed.eventTime || "15:00";
+            const title = parsed.argument.trim();
+            setSchedule((prev) =>
+              [
+                ...prev,
+                {
+                  id: `ev_${Date.now()}`,
+                  time: evTime,
+                  title,
+                  subtitle: "Added via voice command",
+                },
+              ].sort((a, b) => a.time.localeCompare(b.time))
+            );
+            showNotice(`Event scheduled at ${evTime}: ${title}`, true);
+          }
+          break;
+        case "add_memory":
+          if (parsed.memoryValue) {
+            const key = parsed.memoryKey || "Voice Note";
+            const value = parsed.memoryValue;
+            setMemories((prev) => [
+              {
+                id: `mem_${Date.now()}`,
+                category: "note",
+                key,
+                value,
+                updatedAt: new Date().toISOString(),
+              },
+              ...prev,
+            ]);
+            showNotice(`Saved memory: ${key}`, true);
+          }
+          break;
+        case "speak_text":
+          if (parsed.argument) {
+            setTtsText(parsed.argument);
+            setActiveModal("tts");
+            logStatus = "tts";
+            showNotice(`Loaded into Text-to-Audio: "${parsed.argument}"`, true);
+          }
+          break;
+        case "fallback_tts":
+        default:
+          setTtsText(cleaned);
+          logStatus = "tts";
+          showNotice(`Heard: "${cleaned}" (sent to Text-to-Audio).`, true);
+          break;
       }
+
+      recordLog(parsed.matchedLabel, logStatus);
     },
-    [handleSystemScan, handleUndoLast, showNotice]
+    [customVoiceRules, handleSystemScan, handleUndoLast, showNotice, ttsAudioUrl]
   );
 
   const toggleVoiceCommand = useCallback(() => {
@@ -1020,42 +1624,67 @@ export default function App() {
     if (voiceActive && recognitionRef.current) {
       recognitionRef.current.stop();
       setVoiceActive(false);
+      setVoiceInterim("");
       return;
     }
 
     try {
       const rec = new SpeechRec();
       rec.continuous = settings.freeHand;
-      rec.interimResults = false;
-      rec.lang = "en-US";
+      rec.interimResults = true;
+      rec.lang = voiceLang;
       rec.onresult = (event) => {
-        const last = event.results[event.results.length - 1];
-        if (last?.isFinal && last[0]?.transcript) {
-          handleVoiceCommandText(last[0].transcript);
+        const startIdx = typeof event.resultIndex === "number" ? event.resultIndex : 0;
+        let interimText = "";
+        for (let i = startIdx; i < event.results.length; i += 1) {
+          const result = event.results[i];
+          const text = result?.[0]?.transcript || "";
+          if (result?.isFinal && text.trim()) {
+            setVoiceInterim("");
+            handleVoiceCommandText(text, "mic");
+          } else {
+            interimText += text;
+          }
+        }
+        if (interimText.trim()) {
+          setVoiceInterim(interimText.trim());
         }
       };
       rec.onerror = () => {
         setVoiceActive(false);
+        setVoiceInterim("");
         showNotice("Voice recognition unavailable in this browser; switched to mic recorder.");
       };
       rec.onend = () => {
         setVoiceActive(false);
+        setVoiceInterim("");
       };
       recognitionRef.current = rec;
+      setVoiceInterim("");
       setVoiceActive(true);
       rec.start();
-      showNotice("Listening for voice command...");
+      showNotice(`Listening for voice command (${voiceLang})...`);
     } catch {
       setVoiceActive(false);
+      setVoiceInterim("");
       toggleRecording();
     }
-  }, [status, settings.freeHand, voiceActive, handleVoiceCommandText, showNotice, toggleRecording]);
+  }, [
+    status,
+    settings.freeHand,
+    voiceLang,
+    voiceActive,
+    handleVoiceCommandText,
+    showNotice,
+    toggleRecording,
+  ]);
 
   // Free Hand mode sync
   useEffect(() => {
     if (!settings.freeHand && voiceActive && recognitionRef.current) {
       recognitionRef.current.stop();
       setVoiceActive(false);
+      setVoiceInterim("");
     }
   }, [settings.freeHand, voiceActive]);
 
@@ -1070,10 +1699,15 @@ export default function App() {
       abortRef.current();
       abortRef.current = null;
     }
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
     if (recording) stopRecording();
     if (voiceActive && recognitionRef.current) {
       recognitionRef.current.stop();
       setVoiceActive(false);
+      setVoiceInterim("");
     }
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
@@ -1093,6 +1727,9 @@ export default function App() {
     setErrorMsg(null);
     showNotice("Manual control active. All modules online.", true);
   };
+
+  emergencyStopRef.current = handleEmergencyStop;
+  takeControlRef.current = handleTakeControl;
 
   // Copy / TXT / DOCX / ZIP exports
   const handleCopyText = async (textToCopy = transcript) => {
@@ -1431,12 +2068,19 @@ export default function App() {
         </svg>
       )}
 
-      {/* Hidden global audio file input */}
+      {/* Hidden global audio & text file inputs */}
       <input
         ref={fileInputRef}
         type="file"
-        accept=".mp3,.wav,.m4a,.ogg,.flac,.mp4,.webm"
+        accept={AUDIO_ACCEPT_ATTR}
         onChange={handleFileInputChange}
+        className="hidden"
+      />
+      <input
+        ref={ttsFileInputRef}
+        type="file"
+        accept={TEXT_ACCEPT_ATTR}
+        onChange={handleTtsFileInputChange}
         className="hidden"
       />
 
@@ -1507,6 +2151,26 @@ export default function App() {
           >
             {topStatusLabel}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setActiveModal("calendar")}
+            className={`h-8 px-2 border bg-[#00070d]/85 flex items-center gap-1.5 font-hud-mono text-[10px] shrink-0 whitespace-nowrap transition-colors ${
+              !googleNeedsAuth
+                ? "border-[#00ff88]/55 text-emerald-200 hover:border-[#00ff88]"
+                : "border-[var(--hud-cyan)]/35 text-[#8ef7ff] hover:text-white hover:border-[var(--hud-cyan)]"
+            }`}
+            title={
+              !googleNeedsAuth
+                ? `Google connected (${googleUserEmail || "account"})`
+                : "Connect Google Calendar & Tasks"
+            }
+          >
+            <Calendar className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden md:inline">
+              {!googleNeedsAuth ? "GOOGLE ON" : "GOOGLE"}
+            </span>
+          </button>
 
           {undoStack.length > 0 && (
             <button
@@ -1732,37 +2396,93 @@ export default function App() {
                 }
               >
                 <div className="space-y-1">
-                  {schedule.slice(0, 4).map((ev) => (
-                    <button
-                      key={ev.id}
-                      type="button"
-                      onClick={() =>
-                        setSchedule((prev) =>
-                          prev.map((item) =>
-                            item.id === ev.id ? { ...item, done: !item.done } : item
-                          )
-                        )
-                      }
-                      className="w-full flex items-center gap-2 text-left py-0.5 px-1 hover:bg-[var(--hud-cyan)]/10 transition-colors"
-                      title="Click to mark complete"
-                    >
-                      <span className="font-hud-mono text-[10px] text-[var(--hud-cyan)] tabular-nums shrink-0 w-9">
-                        {ev.time}
-                      </span>
-                      <div className="min-w-0 leading-tight">
-                        <div
-                          className={`font-hud-mono text-[10.5px] truncate ${
-                            ev.done ? "text-[#6c98ab] line-through" : "text-white"
-                          }`}
-                        >
-                          {ev.title}
-                        </div>
-                        <div className="font-hud-mono text-[9px] text-[#6faec4] truncate">
-                          {ev.subtitle}
-                        </div>
+                  {!googleNeedsAuth ? (
+                    googleEventsLoading && googleEvents.length === 0 ? (
+                      <div className="py-2 text-center font-hud-mono text-[10px] text-[#7ab6cc]">
+                        Syncing Google Calendar...
                       </div>
-                    </button>
-                  ))}
+                    ) : googleEvents.length === 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setActiveModal("calendar")}
+                        className="w-full py-2 text-center font-hud-mono text-[10px] text-[#7ab6cc] hover:text-white"
+                      >
+                        No upcoming Google events · Open Calendar
+                      </button>
+                    ) : (
+                      (() => {
+                        const todayStart = new Date();
+                        todayStart.setHours(0, 0, 0, 0);
+                        const upcoming = googleEvents.filter(
+                          (ev) => getEventEndMs(ev) >= todayStart.getTime()
+                        );
+                        if (upcoming.length === 0) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => setActiveModal("calendar")}
+                              className="w-full py-2 text-center font-hud-mono text-[10px] text-[#7ab6cc] hover:text-white"
+                            >
+                              No upcoming Google events · Open Calendar
+                            </button>
+                          );
+                        }
+                        return upcoming.slice(0, 4).map((ev) => (
+                          <button
+                            key={ev.id}
+                            type="button"
+                            onClick={() => setActiveModal("calendar")}
+                            className="w-full flex items-center gap-2 text-left py-0.5 px-1 hover:bg-[var(--hud-cyan)]/10 transition-colors"
+                            title="Open in Google Calendar manager"
+                          >
+                            <span className="font-hud-mono text-[10px] text-[var(--hud-cyan)] tabular-nums shrink-0 w-11 truncate">
+                              {formatEventTimeShort(ev)}
+                            </span>
+                            <div className="min-w-0 leading-tight">
+                              <div className="font-hud-mono text-[10.5px] text-white truncate">
+                                {ev.summary || "Untitled event"}
+                              </div>
+                              <div className="font-hud-mono text-[9px] text-[#6faec4] truncate">
+                                {`${formatEventDateLabel(ev)}${ev.location ? ` · ${ev.location}` : ""}`}
+                              </div>
+                            </div>
+                          </button>
+                        ));
+                      })()
+                    )
+                  ) : (
+                    schedule.slice(0, 4).map((ev) => (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        onClick={() =>
+                          setSchedule((prev) =>
+                            prev.map((item) =>
+                              item.id === ev.id ? { ...item, done: !item.done } : item
+                            )
+                          )
+                        }
+                        className="w-full flex items-center gap-2 text-left py-0.5 px-1 hover:bg-[var(--hud-cyan)]/10 transition-colors"
+                        title="Click to mark complete"
+                      >
+                        <span className="font-hud-mono text-[10px] text-[var(--hud-cyan)] tabular-nums shrink-0 w-9">
+                          {ev.time}
+                        </span>
+                        <div className="min-w-0 leading-tight">
+                          <div
+                            className={`font-hud-mono text-[10.5px] truncate ${
+                              ev.done ? "text-[#6c98ab] line-through" : "text-white"
+                            }`}
+                          >
+                            {ev.title}
+                          </div>
+                          <div className="font-hud-mono text-[9px] text-[#6faec4] truncate">
+                            {ev.subtitle}
+                          </div>
+                        </div>
+                      </button>
+                    ))
+                  )}
                 </div>
               </HudModule>
 
@@ -2085,8 +2805,10 @@ export default function App() {
                   <div className="text-center font-hud-mono text-[9.5px] text-[#7ab6cc] truncate tabular-nums">
                     {status === "transcribing"
                       ? `Decoding audio stream · ${decodeProgress}% complete`
+                      : voiceActive && voiceInterim
+                      ? `Hearing: "${voiceInterim}"`
                       : voiceActive
-                      ? 'Listening… try "Open Calendar", "System Scan", or "Open Studio"'
+                      ? 'Listening… try "Open Calendar", "Add task ...", or "System Scan"'
                       : recording
                       ? `Recording microphone · ${formatDuration(recordingSeconds)}`
                       : "Tap the mic for voice commands, or drop an audio file above"}
@@ -2144,7 +2866,11 @@ export default function App() {
                       onClick={() => setActiveModal("tasks")}
                       className="font-hud-mono text-[9.5px] text-[#7ab6cc] hover:text-white"
                     >
-                      <span>{`All (${tasks.length})`}</span>
+                      <span className="tabular-nums">
+                        {!googleNeedsAuth
+                          ? `Tasks (${googleTasks.filter((t) => t.status !== "completed").length})`
+                          : `All (${tasks.length})`}
+                      </span>
                     </button>
                   </div>
                 }
@@ -2187,36 +2913,70 @@ export default function App() {
                 )}
 
                 <div className="space-y-1.5">
-                  {tasks.slice(0, 4).map((tk) => (
-                    <button
-                      key={tk.id}
-                      type="button"
-                      onClick={() =>
-                        setTasks((prev) =>
-                          prev.map((item) =>
-                            item.id === tk.id
-                              ? { ...item, progress: item.progress >= 100 ? 0 : Math.min(100, item.progress + 15) }
-                              : item
+                  {!googleNeedsAuth ? (
+                    googleTasksLoading && googleTasks.length === 0 ? (
+                      <div className="py-2 text-center font-hud-mono text-[10px] text-[#7ab6cc]">
+                        Syncing Google Tasks...
+                      </div>
+                    ) : googleTasks.length === 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setActiveModal("tasks")}
+                        className="w-full py-2 text-center font-hud-mono text-[10px] text-[#7ab6cc] hover:text-white"
+                      >
+                        No tasks in list · Open Task Manager
+                      </button>
+                    ) : (
+                      googleTasks
+                        .filter((t) => t.status !== "completed")
+                        .slice(0, 4)
+                        .map((tk) => (
+                          <button
+                            key={tk.id}
+                            type="button"
+                            onClick={() => setActiveModal("tasks")}
+                            className="w-full text-left flex items-center justify-between gap-2 hover:bg-[var(--hud-cyan)]/8 p-0.5 transition-colors font-hud-mono text-[10.5px]"
+                            title="Manage in Google Tasks"
+                          >
+                            <span className="text-white truncate">{tk.title}</span>
+                            <span className="text-[var(--hud-cyan)] tabular-nums shrink-0 text-[9.5px]">
+                              {tk.due ? tk.due.slice(5, 10) : "OPEN"}
+                            </span>
+                          </button>
+                        ))
+                    )
+                  ) : (
+                    tasks.slice(0, 4).map((tk) => (
+                      <button
+                        key={tk.id}
+                        type="button"
+                        onClick={() =>
+                          setTasks((prev) =>
+                            prev.map((item) =>
+                              item.id === tk.id
+                                ? { ...item, progress: item.progress >= 100 ? 0 : Math.min(100, item.progress + 15) }
+                                : item
+                            )
                           )
-                        )
-                      }
-                      className="w-full text-left block hover:bg-[var(--hud-cyan)]/8 p-0.5 transition-colors"
-                      title="Click to advance progress"
-                    >
-                      <div className="flex items-center justify-between gap-2 font-hud-mono text-[10.5px]">
-                        <span className="text-white truncate">{tk.title}</span>
-                        <span className="text-[var(--hud-cyan)] tabular-nums shrink-0">
-                          {tk.progress}%
-                        </span>
-                      </div>
-                      <div className="mt-0.5 h-1.5 w-full bg-[#00070d] border border-[var(--hud-cyan)]/20 overflow-hidden">
-                        <div
-                          className="h-full bg-gradient-to-r from-[var(--hud-cyan-mid)] to-[var(--hud-cyan)] transition-[width] duration-200"
-                          style={{ width: `${tk.progress}%` }}
-                        />
-                      </div>
-                    </button>
-                  ))}
+                        }
+                        className="w-full text-left block hover:bg-[var(--hud-cyan)]/8 p-0.5 transition-colors"
+                        title="Click to advance progress"
+                      >
+                        <div className="flex items-center justify-between gap-2 font-hud-mono text-[10.5px]">
+                          <span className="text-white truncate">{tk.title}</span>
+                          <span className="text-[var(--hud-cyan)] tabular-nums shrink-0">
+                            {tk.progress}%
+                          </span>
+                        </div>
+                        <div className="mt-0.5 h-1.5 w-full bg-[#00070d] border border-[var(--hud-cyan)]/20 overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-[var(--hud-cyan-mid)] to-[var(--hud-cyan)] transition-[width] duration-200"
+                            style={{ width: `${tk.progress}%` }}
+                          />
+                        </div>
+                      </button>
+                    ))
+                  )}
                 </div>
               </HudModule>
 
@@ -2423,6 +3183,16 @@ export default function App() {
                 ruler="right"
                 panelStyle={look.panelStyle}
                 className="space-y-1.5 shrink-0"
+                right={
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("voice")}
+                    className="font-hud-mono text-[9px] text-[var(--hud-cyan)] hover:text-white uppercase tracking-[0.08em] whitespace-nowrap"
+                    title="Open Voice Command Module"
+                  >
+                    Module
+                  </button>
+                }
               >
 
                 <button
@@ -2482,18 +3252,46 @@ export default function App() {
                   </button>
                 }
               >
-                <div className="space-y-1.5">
+                <div
+                  className={`space-y-1.5 transition-colors ${
+                    isDragOver ? "ring-1 ring-[var(--hud-cyan)] bg-[var(--hud-cyan)]/10" : ""
+                  }`}
+                  onDragOver={handleDragOver}
+                  onDragLeave={handleDragLeave}
+                  onDrop={handleDrop}
+                >
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
                       className="flex-1 min-w-0 px-2 py-1 border border-[var(--hud-cyan)]/35 bg-[#00070d]/85 text-left font-hud-mono text-[10px] text-[#dff6ff] hover:border-[var(--hud-cyan)] flex items-center gap-1.5 truncate"
+                      title={
+                        audioFile
+                          ? `${audioFile.name} (${formatBytes(audioFile.size)})`
+                          : "Upload audio file (max 5 GB)"
+                      }
                     >
                       <Upload className="w-3 h-3 text-[var(--hud-cyan)] shrink-0" />
                       <span className="truncate">
-                        {audioFile ? audioFile.name : "Select audio file"}
+                        {audioFile
+                          ? `${audioFile.name} (${formatBytes(audioFile.size)})`
+                          : "Upload audio (5 GB max)"}
                       </span>
                     </button>
+                    {audioFile && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (fileInputRef.current) fileInputRef.current.value = "";
+                          applyAudioFile(null);
+                        }}
+                        className="px-1.5 py-1 border border-[var(--hud-cyan)]/30 bg-[#00070d] text-[#7ab6cc] hover:text-white shrink-0"
+                        aria-label="Clear audio file"
+                        title="Clear audio file"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={toggleRecording}
@@ -2559,8 +3357,8 @@ export default function App() {
                   <div className="flex items-center justify-between gap-1 font-hud-mono text-[9.5px] text-[#7ab6cc]">
                     <span className="truncate">
                       {transcript
-                        ? `${transcript.trim().split(/\s+/).length} words ready`
-                        : "Ready for audio"}
+                        ? `${transcript.trim().split(/\s+/).length.toLocaleString()}w · ${transcript.length.toLocaleString()}c`
+                        : "Max 5 GB · 50M chars"}
                     </span>
                     <button
                       type="button"
@@ -2593,12 +3391,53 @@ export default function App() {
                   </button>
                 }
               >
-                <div className="space-y-1.5 flex-1 min-h-0 flex flex-col">
+                <div
+                  className={`space-y-1.5 flex-1 min-h-0 flex flex-col transition-colors ${
+                    ttsIsDragOver ? "ring-1 ring-[var(--hud-cyan)] bg-[var(--hud-cyan)]/10" : ""
+                  }`}
+                  onDragOver={handleTtsDragOver}
+                  onDragLeave={handleTtsDragLeave}
+                  onDrop={handleTtsDrop}
+                >
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => ttsFileInputRef.current?.click()}
+                      disabled={ttsReadingFile || ttsGenerating}
+                      className="flex-1 min-w-0 px-2 py-0.5 border border-[var(--hud-cyan)]/35 bg-[#00070d]/85 text-left font-hud-mono text-[9.5px] text-[#dff6ff] hover:border-[var(--hud-cyan)] flex items-center gap-1 truncate disabled:opacity-50"
+                      title={
+                        ttsFile
+                          ? `${ttsFile.name} (${formatBytes(ttsFile.size)} · ${ttsCharCount.toLocaleString()} chars)`
+                          : "Upload text file (max 5 GB / 50M chars)"
+                      }
+                    >
+                      <Upload className="w-2.5 h-2.5 text-[var(--hud-cyan)] shrink-0" />
+                      <span className="truncate">
+                        {ttsReadingFile
+                          ? "Reading..."
+                          : ttsFile
+                          ? `${ttsFile.name} (${formatBytes(ttsFile.size)})`
+                          : "Upload text (5 GB)"}
+                      </span>
+                    </button>
+                    {ttsFile && (
+                      <button
+                        type="button"
+                        onClick={handleClearTtsFile}
+                        className="px-1 py-0.5 border border-[var(--hud-cyan)]/30 bg-[#00070d] text-[#7ab6cc] hover:text-white shrink-0"
+                        aria-label="Clear text file"
+                        title="Clear text file"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </div>
+
                   <textarea
                     value={ttsText}
-                    onChange={(e) => setTtsText(e.target.value.slice(0, 5000))}
-                    placeholder="Type text to speak..."
-                    className="flex-1 min-h-[40px] w-full bg-[#00070d]/90 border border-[var(--hud-cyan)]/30 px-2 py-1 font-hud-mono text-[10.5px] text-[#e6f9ff] placeholder:text-[#4e8599] focus:outline-none focus:border-[var(--hud-cyan)] resize-none"
+                    onChange={(e) => handleChangeTtsText(e.target.value)}
+                    placeholder="Type text or drop .txt/.docx/.md/.srt..."
+                    className="flex-1 min-h-[36px] w-full bg-[#00070d]/90 border border-[var(--hud-cyan)]/30 px-2 py-1 font-hud-mono text-[10.5px] text-[#e6f9ff] placeholder:text-[#4e8599] focus:outline-none focus:border-[var(--hud-cyan)] resize-none"
                   />
 
                   <div className="grid grid-cols-2 gap-1 font-hud-mono text-[10px] shrink-0">
@@ -2631,11 +3470,21 @@ export default function App() {
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
-                      onClick={handleGenerateTts}
-                      disabled={!ttsText.trim() || ttsGenerating || status === "stopped"}
-                      className="hud-btn-cut flex-1 py-1.5 px-2 bg-[var(--hud-cyan)] text-[#000a12] font-display text-[9.5px] font-extrabold tracking-[0.12em] uppercase disabled:opacity-50 whitespace-nowrap"
+                      onClick={ttsGenerating ? handleCancelTts : handleGenerateTts}
+                      disabled={
+                        !ttsGenerating &&
+                        ((!ttsText.trim() && !(ttsFile && ttsIsLargePreview)) ||
+                          ttsReadingFile ||
+                          status === "stopped")
+                      }
+                      className={`hud-btn-cut flex-1 py-1.5 px-2 font-display text-[9.5px] font-extrabold tracking-[0.12em] uppercase disabled:opacity-50 whitespace-nowrap truncate ${
+                        ttsGenerating
+                          ? "bg-red-500/80 text-white"
+                          : "bg-[var(--hud-cyan)] text-[#000a12]"
+                      }`}
+                      title={ttsGenerating ? "Cancel generation" : "Generate speech audio"}
                     >
-                      {ttsGenerating ? "SYNTH..." : "GENERATE"}
+                      {ttsGenerating ? ttsProgress || "CANCEL" : "GENERATE"}
                     </button>
                     <button
                       type="button"
@@ -2656,7 +3505,11 @@ export default function App() {
                       controls
                       className="w-full h-6 accent-[var(--hud-cyan)]"
                     />
-                  ) : null}
+                  ) : (
+                    <div className="font-hud-mono text-[9px] text-[#7ab6cc] truncate">
+                      {ttsCharCount.toLocaleString()} / 50M chars
+                    </div>
+                  )}
                 </div>
               </HudModule>
 
@@ -2941,27 +3794,43 @@ export default function App() {
         }}
         onChangeTimestamps={setIncludeTimestamps}
         onTranscribe={handleTranscribe}
-        onChangeTranscript={setTranscript}
+        onChangeTranscript={handleChangeTranscript}
         onCopyTranscript={() => handleCopyText()}
         onExportTxt={handleExportTxt}
         onExportDocx={() => handleExportDocx()}
+        onDropAudioFile={applyAudioFile}
         ttsText={ttsText}
+        ttsFile={ttsFile}
+        ttsCharCount={ttsCharCount}
+        ttsIsLargePreview={ttsIsLargePreview}
+        ttsReadingFile={ttsReadingFile}
         ttsVoice={ttsVoice}
         ttsLanguage={ttsLanguage}
         ttsStyle={ttsStyle}
         ttsGenerating={ttsGenerating}
+        ttsProgress={ttsProgress}
         ttsAudioUrl={ttsAudioUrl}
         ttsError={ttsError}
-        onChangeTtsText={setTtsText}
+        onChangeTtsText={handleChangeTtsText}
+        onTriggerTtsUpload={() => ttsFileInputRef.current?.click()}
+        onDropTtsFile={(file) => void applyTtsFile(file)}
+        onClearTtsFile={handleClearTtsFile}
         onChangeTtsVoice={setTtsVoice}
         onChangeTtsLanguage={setTtsLanguage}
         onChangeTtsStyle={setTtsStyle}
         onUseTranscriptForTts={() => {
-          if (!transcript.trim()) return;
-          setTtsText(transcript.trim().slice(0, 5000));
+          const clean = transcript.trim();
+          if (!clean) return;
+          const capped = clean.slice(0, MAX_TEXT_CHARS);
+          if (ttsFileInputRef.current) ttsFileInputRef.current.value = "";
+          setTtsFile(null);
+          setTtsIsLargePreview(false);
+          setTtsText(capped);
+          setTtsCharCount(capped.length);
           showNotice("Transcript loaded into Text-to-Audio.");
         }}
         onGenerateTts={handleGenerateTts}
+        onCancelTts={handleCancelTts}
         onDownloadTtsWav={handleDownloadTtsWav}
         onClearTts={handleClearTts}
         look={look}
@@ -3034,6 +3903,210 @@ export default function App() {
         onToggleVoiceCommand={toggleVoiceCommand}
         voiceActive={voiceActive}
         historyCount={history.length}
+        speechSupported={speechSupported}
+        voiceInterim={voiceInterim}
+        voiceLang={voiceLang}
+        voiceLog={voiceLog}
+        customVoiceRules={customVoiceRules}
+        onChangeVoiceLang={(lang) => {
+          setVoiceLang(lang);
+          showNotice(`Voice language set to ${lang}.`);
+        }}
+        onExecuteVoiceCommand={handleVoiceCommandText}
+        onClearVoiceLog={() => {
+          if (voiceLog.length === 0) return;
+          const snapshot = [...voiceLog];
+          setVoiceLog([]);
+          pushUndo("Clear voice command log", () => setVoiceLog(snapshot));
+          showNotice("Voice command log cleared.");
+        }}
+        onAddCustomVoiceRule={(phrase, actionId) => {
+          const rule: CustomVoiceRule = {
+            id: `cvr_${Date.now()}`,
+            phrase: phrase.trim(),
+            actionId,
+            createdAt: new Date().toISOString(),
+          };
+          setCustomVoiceRules((prev) => [rule, ...prev]);
+          showNotice(`Voice rule added: "${rule.phrase}"`);
+        }}
+        onDeleteCustomVoiceRule={(id) => {
+          const removed = customVoiceRules.find((r) => r.id === id);
+          setCustomVoiceRules((prev) => prev.filter((r) => r.id !== id));
+          if (removed) {
+            pushUndo(`Remove voice rule "${removed.phrase}"`, () =>
+              setCustomVoiceRules((prev) => [removed, ...prev])
+            );
+          }
+        }}
+        googleCheckingAuth={googleCheckingAuth}
+        googleNeedsAuth={googleNeedsAuth}
+        googleUserEmail={googleUserEmail}
+        googleIsSigningIn={googleIsSigningIn}
+        googleAuthNotice={googleAuthNotice}
+        onGoogleSignIn={() => {
+          void handleGoogleSignIn();
+        }}
+        onGoogleSignOut={() => {
+          void handleGoogleSignOut();
+        }}
+        googleEvents={googleEvents}
+        googleCalendarTitle={googleCalendarTitle}
+        googleCalendarTimeZone={googleCalendarTimeZone}
+        googleEventsLastSyncedAt={googleEventsLastSyncedAt}
+        googleEventsLoading={googleEventsLoading}
+        googleEventsError={googleEventsError}
+        onRefreshGoogleEvents={() => {
+          void refreshGoogleEvents();
+        }}
+        onCreateGoogleEvent={async (input: CalendarEventInput) => {
+          if (!googleToken) {
+            handleGoogleExpired();
+            return;
+          }
+          try {
+            await createCalendarEvent(googleToken, input);
+            showNotice(`Google Calendar event created: ${input.summary}`, true);
+            await refreshGoogleEvents(googleToken);
+          } catch (err) {
+            if (err instanceof GoogleAuthExpiredError) {
+              handleGoogleExpired();
+            } else {
+              setGoogleEventsError(
+                err instanceof Error ? err.message : "Could not create event."
+              );
+            }
+          }
+        }}
+        onUpdateGoogleEvent={async (eventId: string, input: CalendarEventInput) => {
+          if (!googleToken) {
+            handleGoogleExpired();
+            return;
+          }
+          try {
+            await updateCalendarEvent(googleToken, eventId, input);
+            showNotice(`Google Calendar event updated: ${input.summary}`, true);
+            await refreshGoogleEvents(googleToken);
+          } catch (err) {
+            if (err instanceof GoogleAuthExpiredError) {
+              handleGoogleExpired();
+            } else {
+              setGoogleEventsError(
+                err instanceof Error ? err.message : "Could not update event."
+              );
+            }
+          }
+        }}
+        onDeleteGoogleEvent={async (eventId: string) => {
+          if (!googleToken) {
+            handleGoogleExpired();
+            return;
+          }
+          try {
+            await deleteCalendarEvent(googleToken, eventId);
+            showNotice("Google Calendar event deleted.");
+            await refreshGoogleEvents(googleToken);
+          } catch (err) {
+            if (err instanceof GoogleAuthExpiredError) {
+              handleGoogleExpired();
+            } else {
+              setGoogleEventsError(
+                err instanceof Error ? err.message : "Could not delete event."
+              );
+            }
+          }
+        }}
+        googleTaskLists={googleTaskLists}
+        googleSelectedListId={googleSelectedListId}
+        onSelectGoogleTaskList={(listId: string) => {
+          setGoogleSelectedListId(listId);
+          void refreshGoogleTasks(undefined, listId);
+        }}
+        onCreateGoogleTaskList={async (title: string) => {
+          if (!googleToken) {
+            handleGoogleExpired();
+            return;
+          }
+          try {
+            const created = await createTaskList(googleToken, title);
+            setGoogleTaskLists((prev) => [...prev, created]);
+            setGoogleSelectedListId(created.id);
+            setGoogleTasks([]);
+            showNotice(`Task list created: ${created.title}`, true);
+          } catch (err) {
+            if (err instanceof GoogleAuthExpiredError) {
+              handleGoogleExpired();
+            } else {
+              setGoogleTasksError(
+                err instanceof Error ? err.message : "Could not create task list."
+              );
+            }
+          }
+        }}
+        googleTasks={googleTasks}
+        googleTasksLoading={googleTasksLoading}
+        googleTasksError={googleTasksError}
+        onRefreshGoogleTasks={() => {
+          void refreshGoogleTasks();
+        }}
+        onCreateGoogleTask={async (input: TaskInput) => {
+          if (!googleToken || !googleSelectedListId) {
+            if (!googleToken) handleGoogleExpired();
+            return;
+          }
+          try {
+            await createTask(googleToken, googleSelectedListId, input);
+            showNotice(`Google Task added: ${input.title}`, true);
+            await refreshGoogleTasks(googleToken, googleSelectedListId);
+          } catch (err) {
+            if (err instanceof GoogleAuthExpiredError) {
+              handleGoogleExpired();
+            } else {
+              setGoogleTasksError(
+                err instanceof Error ? err.message : "Could not create task."
+              );
+            }
+          }
+        }}
+        onUpdateGoogleTask={async (taskId: string, patch: Partial<TaskInput>) => {
+          if (!googleToken || !googleSelectedListId) {
+            if (!googleToken) handleGoogleExpired();
+            return;
+          }
+          try {
+            await updateTask(googleToken, googleSelectedListId, taskId, patch);
+            showNotice("Google Task updated.", true);
+            await refreshGoogleTasks(googleToken, googleSelectedListId);
+          } catch (err) {
+            if (err instanceof GoogleAuthExpiredError) {
+              handleGoogleExpired();
+            } else {
+              setGoogleTasksError(
+                err instanceof Error ? err.message : "Could not update task."
+              );
+            }
+          }
+        }}
+        onDeleteGoogleTask={async (taskId: string) => {
+          if (!googleToken || !googleSelectedListId) {
+            if (!googleToken) handleGoogleExpired();
+            return;
+          }
+          try {
+            await deleteTask(googleToken, googleSelectedListId, taskId);
+            showNotice("Google Task deleted.");
+            await refreshGoogleTasks(googleToken, googleSelectedListId);
+          } catch (err) {
+            if (err instanceof GoogleAuthExpiredError) {
+              handleGoogleExpired();
+            } else {
+              setGoogleTasksError(
+                err instanceof Error ? err.message : "Could not delete task."
+              );
+            }
+          }
+        }}
+        onRequestConfirm={setConfirmRequest}
       />
     </div>
   );

@@ -42,6 +42,7 @@ export interface ServerHealth {
   localBundle: string;
   hasApiKey: boolean;
   maxUploadMb: number;
+  maxChars?: number;
   allowedExtensions: string[];
 }
 
@@ -157,5 +158,66 @@ export interface ConfirmRequest {
   confirmLabel: string;
   danger?: boolean;
   onConfirm: () => void;
+}
+
+export type VoiceCommandLang = "en-US" | "bn-BD" | "hi-IN" | "en-GB";
+
+export type VoiceActionId =
+  | "open_calendar"
+  | "system_scan"
+  | "open_alerts"
+  | "open_devices"
+  | "open_tasks"
+  | "open_stt"
+  | "open_tts"
+  | "open_python"
+  | "open_guide"
+  | "open_history"
+  | "open_look"
+  | "open_memory"
+  | "open_plugins"
+  | "open_setup"
+  | "open_controls"
+  | "open_screen"
+  | "open_voice"
+  | "undo"
+  | "emergency_stop"
+  | "take_control"
+  | "toggle_free_hand"
+  | "toggle_speak"
+  | "toggle_auto_approve"
+  | "clear_tts"
+  | "set_theme"
+  | "set_weather"
+  | "add_task"
+  | "add_event"
+  | "add_memory"
+  | "speak_text"
+  | "fallback_tts";
+
+export interface VoiceCommandLogEntry {
+  id: string;
+  rawText: string;
+  matchedLabel: string;
+  actionId: VoiceActionId;
+  source: "mic" | "text" | "preset";
+  status: "ok" | "tts" | "err";
+  createdAt: string;
+}
+
+export interface CustomVoiceRule {
+  id: string;
+  phrase: string;
+  actionId: Exclude<
+    VoiceActionId,
+    | "set_theme"
+    | "set_weather"
+    | "add_task"
+    | "add_event"
+    | "add_memory"
+    | "speak_text"
+    | "fallback_tts"
+  >;
+  createdAt: string;
 }
 
